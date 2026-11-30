@@ -144,7 +144,9 @@ impl GpuForward {
     pub fn start(dir: &Path, lanes: usize, max_ctx: usize, decode_tc: bool, prefix_on: bool, attn_single_pass: bool,
                  spec: Option<crate::inkling2::mtp::serve::SpecOpts>, image_max_tokens: usize) -> Result<GpuForward> {
         let dev = cudarc::driver::CudaDevice::new(0).map_err(|e| anyhow!("CudaDevice::new(0): {e:?}"))?;
+        super::allocation_sample(&dev, "before-weights", None);
         let g = GpuModel::load(dir, &dev)?;
+        super::allocation_sample(&dev, "target-weights", None);
         Self::start_model(g, dir, lanes, max_ctx, decode_tc, prefix_on, attn_single_pass, spec, image_max_tokens)
     }
 
@@ -157,6 +159,7 @@ impl GpuForward {
         mt::set(&mt::TP_WORLD, g.rank.world as u64);
         // vision (TP: the tower runs on the head only; its features enter the prompt rows of the Forward op)
         let vis = load_vision(&dev, dir, image_max_tokens);
+        super::allocation_sample(&dev, "vision", None);
         // the speculative rounds verify through verify_lanes (CUDA-core decode attention, device positions)
         if decode_tc && spec.is_some() {
             crate::boot_report::notice("--inkling2-decode-attn-tc: a plain-decode diagnostic; speculation is on, so decode and verify use the lanes attention (the option is ignored)");
@@ -164,13 +167,15 @@ impl GpuForward {
         g.decode_tc = decode_tc && spec.is_none();
         g.attn_single_pass = attn_single_pass;
         let ws = g.new_work()?;
+        super::allocation_sample(&dev, "target-work", None);
         let pool = if g.rank.is_solo() && kv_vmm::requested_mode() == Some(Mode::Full) {
             dev.bind_to_thread()?;
             Some(KvVmm::new(Mode::Full, dev.ordinal(), None)?)
         } else { None };
         let mut state = WorkerState { ws, lanes: Vec::with_capacity(lanes), spec: None, vis, pool, g };
-        for _ in 0..lanes {
+        for i in 0..lanes {
             state.lanes.push(state.g.new_lane_with_pool(max_ctx, state.pool.as_mut())?);
+            super::allocation_sample(&dev, "target-lane", Some(i));
         }
         state.g.bind_lanes(&mut state.ws, &state.lanes)?;
         let eos = state.g.cfg.eos.clone();
@@ -192,6 +197,7 @@ impl GpuForward {
             }
             None => None,
         };
+        super::allocation_sample(&dev, "ready", None);
         let vision = state.vis.is_some();
         let pool_stats = state.pool.as_mut().map(|pool| {
             pool.seal();

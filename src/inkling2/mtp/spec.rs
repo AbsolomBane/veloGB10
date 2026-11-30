@@ -42,13 +42,23 @@ impl Spec {
     pub(super) fn new_with_pool(g: &GpuModel, pack: &super::super::pack::Inkling2Pack, ws: &mut Work,
                                lanes: usize, max_ctx: usize, mut pool: Option<&mut KvVmm>) -> Result<Spec> {
         let dev = MtpDev::load(g, pack)?;
-        let w = (0..lanes).map(|_| dev.new_work(&g.dev)).collect::<Result<Vec<_>>>()?;
-        let ls = (0..lanes).map(|_| dev.new_lane(&g.dev, max_ctx, pool.as_deref_mut())).collect::<Result<Vec<_>>>()?;
+        super::super::model::allocation_sample(&g.dev, "mtp-weights", None);
+        let mut w = Vec::with_capacity(lanes);
+        for i in 0..lanes {
+            w.push(dev.new_work(&g.dev)?);
+            super::super::model::allocation_sample(&g.dev, "mtp-work", Some(i));
+        }
+        let mut ls = Vec::with_capacity(lanes);
+        for i in 0..lanes {
+            ls.push(dev.new_lane(&g.dev, max_ctx, pool.as_deref_mut())?);
+            super::super::model::allocation_sample(&g.dev, "mtp-lane", Some(i));
+        }
         let mut t = g.dev.alloc_zeros::<u16>(CHUNK * 4 * D)?;
         g.dev.memset_zeros(&mut t)?;
         ws.taps = Some(t);
         ws.tap_visits = dev.tap_visits();
         let batch = dev.new_batch(&g.dev)?;
+        super::super::model::allocation_sample(&g.dev, "mtp-batch-and-taps", None);
         Ok(Spec { dev, w, lanes: ls, batch })
     }
 

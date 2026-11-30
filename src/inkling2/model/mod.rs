@@ -43,6 +43,30 @@ use cudarc::driver::{sys, CudaDevice, CudaSlice};
 use std::path::Path;
 use std::sync::Arc;
 
+/// Debug-only snapshots round off startup's queued allocations before reading CUDA counters.
+pub(in crate::inkling2) fn allocation_sample(dev: &Arc<CudaDevice>, stage: &str, index: Option<usize>) {
+    if !crate::boot_report::debug() { return; }
+    if let Err(e) = dev.bind_to_thread() {
+        crate::reprintln!("INK2_ALLOC {stage}: context bind failed: {e:?}");
+        return;
+    }
+    let (mut free, mut total) = (0, 0);
+    let status = unsafe { sys::cuCtxSynchronize() };
+    if status != sys::CUresult::CUDA_SUCCESS {
+        crate::reprintln!("INK2_ALLOC {stage}: CUDA synchronization failed: {status:?}");
+        return;
+    }
+    let status = unsafe { sys::cuMemGetInfo_v2(&mut free, &mut total) };
+    if status != sys::CUresult::CUDA_SUCCESS {
+        crate::reprintln!("INK2_ALLOC {stage}: CUDA memory query failed: {status:?}");
+        return;
+    }
+    let (reserved, used) = crate::dsv41::tp::mem::pool_mem(dev);
+    let available = crate::memwatch::mem_available_bytes().unwrap_or(0);
+    let index = index.map_or_else(|| "-".into(), |i| i.to_string());
+    crate::rprintln!("INK2_ALLOC stage={stage} index={index} cuda_free={free} cuda_total={total} default_reserved={reserved} default_used={used} mem_available={available}");
+}
+
 pub const D: usize = 2304;
 /// Rows per prefill chunk (the plan's 2,048) = the work-buffer capacity.
 pub const CHUNK: usize = 2048;
@@ -1168,6 +1192,7 @@ impl GpuModel {
                 let capture = GraphCapture::begin(self.k, st)?;
                 self.run(ws, &Rows::Lanes(n, runs), n, idp, &outr)?;
                 ws.graphs.exec[gi] = Some(capture.instantiate()?);
+                allocation_sample(&self.dev, "graph", Some(gi));
             }
             let (_, x) = ws.graphs.exec[gi].unwrap();
             let e = sys::cuGraphLaunch(x, st);
