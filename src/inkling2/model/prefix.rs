@@ -88,8 +88,8 @@ impl GpuModel {
                 ensure!(cap >= WIN && cap.is_power_of_two(), "sliding cache rows {cap}");
                 let a = p.saturating_sub(WIN);
                 let rb = rowb(lane, slot);
-                copy_rows(dp(&lane.kc[slot]), cap, dp(buf), a, p, to_snap, rb)?;
-                copy_rows(dp(&lane.vc[slot]), cap, dp(buf) + (WIN * rb) as u64, a, p, to_snap, rb)?;
+                copy_rows(lane.kc[slot].ptr(), cap, dp(buf), a, p, to_snap, rb)?;
+                copy_rows(lane.vc[slot].ptr(), cap, dp(buf) + (WIN * rb) as u64, a, p, to_snap, rb)?;
             }
             let mut off = 0u64;
             for r in &lane.ring[slot] {

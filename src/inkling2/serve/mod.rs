@@ -136,12 +136,14 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     let spec = spec_opts(args, &su.mtp, Path::new(model_dir));
     let fwd = if su.tp >= 2 {
         // S-INK2-TP2: this box is the head (rank 0); the nodes run `--node` (zero-config)
+        crate::kv_vmm::note_tp_role();
         let boot = crate::inkling2::tp::launch::boot_head(args, Path::new(model_dir), su.tp)?;
         crate::boot_report::notice(&format!("inkling2 TP={}: {}", boot.world, boot.describe));
         crate::inkling2::model::serve::GpuForward::start_model(boot.model, Path::new(model_dir), su.lanes, su.settings.max_seq_len, tc, su.prefix_on, sp, spec, su.settings.image_max_tokens)?
     } else {
         crate::inkling2::model::serve::GpuForward::start(Path::new(model_dir), su.lanes, su.settings.max_seq_len, tc, su.prefix_on, sp, spec, su.settings.image_max_tokens)?
     };
+    crate::kv_vmm::note_inkling_full_only();
     serve_with(args, model_dir, Arc::new(fwd))
 }
 

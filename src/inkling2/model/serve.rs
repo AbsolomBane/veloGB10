@@ -19,6 +19,9 @@ use super::prefix::{Entry, Snap};
 use crate::inkling2::mtp::gpu::MtpSnap;
 use super::{GpuModel, Lane, Seg, Work, CHUNK};
 use anyhow::{anyhow, Result};
+use cudarc::driver::sys;
+
+use crate::kv_vmm::{self, KvVmm, Mode};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -39,6 +42,34 @@ pub(crate) struct Req {
 }
 
 pub struct GpuForward { tx: Mutex<Sender<Req>>, eos: Vec<u32>, vision: bool, name: &'static str }
+
+/// One owner from the first reservation through worker shutdown. Field order keeps the views
+/// and graph state ahead of the pool, and the model's CUDA context alive through pool cleanup.
+struct WorkerState {
+    ws: Work,
+    lanes: Vec<Lane>,
+    spec: Option<crate::inkling2::mtp::serve::SpecState>,
+    vis: Option<VisionGpu>,
+    pool: Option<KvVmm>,
+    g: GpuModel,
+}
+
+impl Drop for WorkerState {
+    fn drop(&mut self) {
+        if self.pool.is_none() { return; }
+        match self.g.dev.bind_to_thread() {
+            Ok(()) => {
+                // The graph replay stream is separate from the device's ordinary launch stream.
+                let status = unsafe { sys::cuCtxSynchronize() };
+                if status != sys::CUresult::CUDA_SUCCESS {
+                    crate::reprintln!("inkling2 KV pool teardown: CUDA synchronization failed: {status:?}");
+                }
+            }
+            Err(e) => crate::reprintln!("inkling2 KV pool teardown: CUDA context bind failed: {e:?}"),
+        }
+        self.ws.graphs.clear();
+    }
+}
 
 /// Tower-output cache budget on the device (features of recently seen images).
 const TOWER_CACHE_BYTES: usize = 256 << 20;
@@ -133,15 +164,21 @@ impl GpuForward {
         g.decode_tc = decode_tc && spec.is_none();
         g.attn_single_pass = attn_single_pass;
         let ws = g.new_work()?;
-        let mut ws = ws;
-        let mut ls = Vec::new();
-        for _ in 0..lanes { ls.push(g.new_lane(max_ctx)?); }
-        g.bind_lanes(&mut ws, &ls)?;
-        let eos = g.cfg.eos.clone();
+        let pool = if g.rank.is_solo() && kv_vmm::requested_mode() == Some(Mode::Full) {
+            dev.bind_to_thread()?;
+            Some(KvVmm::new(Mode::Full, dev.ordinal(), None)?)
+        } else { None };
+        let mut state = WorkerState { ws, lanes: Vec::with_capacity(lanes), spec: None, vis, pool, g };
+        for _ in 0..lanes {
+            state.lanes.push(state.g.new_lane_with_pool(max_ctx, state.pool.as_mut())?);
+        }
+        state.g.bind_lanes(&mut state.ws, &state.lanes)?;
+        let eos = state.g.cfg.eos.clone();
         let (tx, rx) = channel::<Req>();
         let eos2 = eos.clone();
-        let sp = match spec {
+        state.spec = match spec {
             Some(o) => {
+                let g = &state.g;
                 let pack = crate::inkling2::pack::Inkling2Pack::open(dir)?;
                 if !g.rank.is_solo() {
                     // Drop 1: vocab-parallel speculation across all W ranks (reusing each rank's 1/W LM head slice,
@@ -151,12 +188,25 @@ impl GpuForward {
                         g.rank.world, g.rank.world, g.rank.world
                     ));
                 }
-                Some(crate::inkling2::mtp::serve::SpecState::new(&g, &pack, &mut ws, lanes, max_ctx, o)?)
+                Some(crate::inkling2::mtp::serve::SpecState::new(g, &pack, &mut state.ws, lanes, max_ctx, o, state.pool.as_mut())?)
             }
             None => None,
         };
-        let vision = vis.is_some();
-        std::thread::Builder::new().name("inkling2-gpu".into()).spawn(move || worker(g, ws, ls, rx, eos2, prefix_on, sp, vis))?;
+        let vision = state.vis.is_some();
+        let pool_stats = state.pool.as_mut().map(|pool| {
+            pool.seal();
+            (pool.pool_bytes(), pool.mapped_bytes(), pool.reserved_bytes())
+        });
+        std::thread::Builder::new().name("inkling2-gpu".into()).spawn(move || worker(state, rx, eos2, prefix_on))?;
+        if let Some((physical, mapped, reserved)) = pool_stats {
+            kv_vmm::POOL_BYTES.store(physical as u64, Ordering::Relaxed);
+            kv_vmm::MAPPED_BYTES.store(mapped as u64, Ordering::Relaxed);
+            kv_vmm::RESERVED_BYTES.store(reserved as u64, Ordering::Relaxed);
+            kv_vmm::note_engaged(Mode::Full);
+            crate::boot_report::notice(&format!(
+                "inkling2 KV pool full: {physical} physical bytes, {mapped} mapped bytes, {reserved} reserved address bytes"
+            ));
+        }
         Ok(GpuForward { tx: Mutex::new(tx), eos, vision, name })
     }
 }
@@ -188,8 +238,9 @@ impl Forward for GpuForward {
 /// Rows per prefill chunk while other lanes are decoding (they wait one chunk, never a whole prompt).
 const INTERLEAVE_CHUNK: usize = 512;
 
-fn worker(g: GpuModel, mut ws: Work, mut lanes: Vec<Lane>, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: bool,
-          mut spec: Option<crate::inkling2::mtp::serve::SpecState>, mut vis: Option<VisionGpu>) {
+fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: bool) {
+    let WorkerState { g, ws, lanes, spec, vis, .. } = &mut state;
+    let g: &GpuModel = g;
     if spec.is_some() { mt::set(&mt::SPEC_ON, 1); }
     let mut tcache = TowerCache::new(TOWER_CACHE_BYTES);
     let n = lanes.len();
@@ -233,7 +284,7 @@ fn worker(g: GpuModel, mut ws: Work, mut lanes: Vec<Lane>, rx: Receiver<Req>, eo
             if let Some((p, _)) = hit {
                 let e = cache[li].as_ref().unwrap();
                 let r = g.snap_restore(&lanes[li], &e.snap, p).and_then(|_| match (spec.as_ref(), e.mtp.as_ref()) {
-                    (Some(s), Some(ms)) => s.snap_restore(&g, li, ms),
+                    (Some(s), Some(ms)) => s.snap_restore(g, li, ms),
                     (Some(_), None) => Err(anyhow!("prefix cache: entry without drafter state")),
                     _ => Ok(()),
                 });
@@ -246,7 +297,7 @@ fn worker(g: GpuModel, mut ws: Work, mut lanes: Vec<Lane>, rx: Receiver<Req>, eo
             // the images whose rows are still to prefill (towers run now, features copied to the lane)
             limg[li].clear();
             if let Some(vr) = req.vision.as_ref() {
-                if let Err(e) = splice_images(&g, &mut vis, &mut tcache, vr, pf, &mut limg[li]) {
+                if let Err(e) = splice_images(g, vis, &mut tcache, vr, pf, &mut limg[li]) {
                     let _ = req.out.send(Ev::Done(Err(e)));
                     continue;
                 }
@@ -270,13 +321,13 @@ fn worker(g: GpuModel, mut ws: Work, mut lanes: Vec<Lane>, rx: Receiver<Req>, eo
             ws.set_img_chunk(&img, i0, m);
             let r = {
                 let refs: Vec<&Lane> = lanes.iter().collect();
-                g.forward(&mut ws, &refs, &[Seg { lane: li, p0: lanes[li].pos, m }], &a.req.prompt[i0..i0 + m], if last { &outr[..] } else { &[][..] })
+                g.forward(ws, &refs, &[Seg { lane: li, p0: lanes[li].pos, m }], &a.req.prompt[i0..i0 + m], if last { &outr[..] } else { &[][..] })
             };
             mt::add(&mt::FWD_PREFILL_TOKENS, m as u64);
             if decoding { mt::inc(&mt::FWD_INTERLEAVED_CHUNKS); }
             let r = r.and_then(|_| {
                 // the drafter context of the chunk's rows, from the target's taps (S6)
-                if let Some(s) = spec.as_mut() { s.commit_prefill(&g, &ws, li, m, lanes[li].pos)?; }
+                if let Some(s) = spec.as_mut() { s.commit_prefill(g, ws, li, m, lanes[li].pos)?; }
                 lanes[li].pos += m;
                 a.pf += m;
                 if !last { return Ok(None); }
@@ -284,13 +335,13 @@ fn worker(g: GpuModel, mut ws: Work, mut lanes: Vec<Lane>, rx: Receiver<Req>, eo
                     let (mut sn, mut ms) = match spare[li].take() { Some(s) => s, None => (g.new_snap(&lanes[li])?, None) };
                     g.snap_save(&lanes[li], &mut sn)?;
                     if let Some(s) = spec.as_ref() {
-                        let mut x = match ms.take() { Some(x) => x, None => s.new_snap(&g, li)? };
-                        s.snap_save(&g, li, &mut x)?;
+                        let mut x = match ms.take() { Some(x) => x, None => s.new_snap(g, li)? };
+                        s.snap_save(g, li, &mut x)?;
                         ms = Some(x);
                     }
                     cache[li] = Some(Entry { toks: a.req.prompt.clone(), snap: sn, mtp: ms, img: img_sig(a.req.vision.as_deref(), len) });
                 }
-                first_token(&g, &mut ws, &a.req, 0, v).map(Some)
+                first_token(g, ws, &a.req, 0, v).map(Some)
             });
             match r {
                 Ok(None) => {}
@@ -300,7 +351,7 @@ fn worker(g: GpuModel, mut ws: Work, mut lanes: Vec<Lane>, rx: Receiver<Req>, eo
                     if emit_tok(&mut a, &eos, lanes[li].max_ctx, lanes[li].pos) { act[li] = Some(a); }
                 }
                 Err(e) => {
-                    tp_fatal(&g, &e);
+                    tp_fatal(g, &e);
                     cache[li] = None;
                     if let Some(a) = act[li].take() { let _ = a.req.out.send(Ev::Done(Err(e))); }
                 }
@@ -311,8 +362,8 @@ fn worker(g: GpuModel, mut ws: Work, mut lanes: Vec<Lane>, rx: Receiver<Req>, eo
         if rows.is_empty() { continue; }
         if let Some(s) = spec.as_mut() {
             // speculative round (or a plain step through the same verify entry, when the controller says so)
-            if let Err(e) = s.step(&g, &mut ws, &mut lanes, &mut act, &rows, v, &eos) {
-                tp_fatal(&g, &e);
+            if let Err(e) = s.step(g, ws, lanes, &mut act, &rows, v, &eos) {
+                tp_fatal(g, &e);
                 let msg = format!("{e:#}");
                 for &i in &rows { if let Some(a) = act[i].take() { let _ = a.req.out.send(Ev::Done(Err(anyhow!("inkling2 speculative round: {msg}")))); } }
             }
@@ -324,14 +375,14 @@ fn worker(g: GpuModel, mut ws: Work, mut lanes: Vec<Lane>, rx: Receiver<Req>, eo
             let segs: Vec<Seg> = rows.iter().map(|&i| Seg { lane: i, p0: lanes[i].pos, m: 1 }).collect();
             let outr: Vec<usize> = (0..rows.len()).collect();
             let refs: Vec<&Lane> = lanes.iter().collect();
-            g.forward(&mut ws, &refs, &segs, &ids, &outr)
+            g.forward(ws, &refs, &segs, &ids, &outr)
         } else {
             // one launch per op for all lanes, device-side positions: the step is one CUDA graph replay
             let rl: Vec<(usize, u32)> = rows.iter().zip(&ids).map(|(&i, &t)| (i, t)).collect();
-            g.decode_lanes(&mut ws, &lanes, &rl, true)
+            g.decode_lanes(ws, lanes, &rl, true)
         };
         if let Err(e) = res {
-            tp_fatal(&g, &e);
+            tp_fatal(g, &e);
             let msg = format!("{e:#}");
             for &i in &rows { if let Some(a) = act[i].take() { let _ = a.req.out.send(Ev::Done(Err(anyhow!("inkling2 forward: {msg}")))); } }
             continue;
@@ -339,7 +390,7 @@ fn worker(g: GpuModel, mut ws: Work, mut lanes: Vec<Lane>, rx: Receiver<Req>, eo
         mt::inc(&mt::FWD_DECODE_STEPS);
         mt::add(&mt::FWD_DECODE_ROWS, rows.len() as u64);
         for &i in &rows { lanes[i].pos += 1; }
-        let toks = sample_rows(&g, &mut ws, &rows, &act, v);
+        let toks = sample_rows(g, ws, &rows, &act, v);
         match toks {
             Ok(toks) => {
                 for (j, &i) in rows.iter().enumerate() {
@@ -350,7 +401,7 @@ fn worker(g: GpuModel, mut ws: Work, mut lanes: Vec<Lane>, rx: Receiver<Req>, eo
                 }
             }
             Err(e) => {
-                tp_fatal(&g, &e);
+                tp_fatal(g, &e);
                 let msg = format!("{e:#}");
                 for &i in &rows { if let Some(a) = act[i].take() { let _ = a.req.out.send(Ev::Done(Err(anyhow!("inkling2 sampler: {msg}")))); } }
             }
@@ -450,3 +501,7 @@ fn splice_images(g: &GpuModel, vis: &mut Option<VisionGpu>, cache: &mut TowerCac
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "kv_pool_tests.rs"]
+mod kv_pool_tests;

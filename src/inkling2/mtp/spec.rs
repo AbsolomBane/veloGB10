@@ -9,6 +9,7 @@ use super::policy::Policy;
 use super::super::gpu::dp;
 use super::super::model::{GpuModel, Lane, Seg, Work, CHUNK, D};
 use anyhow::{ensure, Result};
+use crate::kv_vmm::KvVmm;
 
 pub struct Spec {
     pub dev: MtpDev,
@@ -35,9 +36,14 @@ pub struct Round {
 
 impl Spec {
     pub fn new(g: &GpuModel, pack: &super::super::pack::Inkling2Pack, ws: &mut Work, lanes: usize, max_ctx: usize) -> Result<Spec> {
+        Self::new_with_pool(g, pack, ws, lanes, max_ctx, None)
+    }
+
+    pub(super) fn new_with_pool(g: &GpuModel, pack: &super::super::pack::Inkling2Pack, ws: &mut Work,
+                               lanes: usize, max_ctx: usize, mut pool: Option<&mut KvVmm>) -> Result<Spec> {
         let dev = MtpDev::load(g, pack)?;
         let w = (0..lanes).map(|_| dev.new_work(&g.dev)).collect::<Result<Vec<_>>>()?;
-        let ls = (0..lanes).map(|_| dev.new_lane(&g.dev, max_ctx)).collect::<Result<Vec<_>>>()?;
+        let ls = (0..lanes).map(|_| dev.new_lane(&g.dev, max_ctx, pool.as_deref_mut())).collect::<Result<Vec<_>>>()?;
         let mut t = g.dev.alloc_zeros::<u16>(CHUNK * 4 * D)?;
         g.dev.memset_zeros(&mut t)?;
         ws.taps = Some(t);

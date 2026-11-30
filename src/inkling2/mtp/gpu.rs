@@ -20,6 +20,8 @@ use super::super::pack::Inkling2Pack;
 use anyhow::{ensure, Context, Result};
 use cudarc::driver::{CudaDevice, CudaSlice, DeviceRepr, DeviceSlice};
 use std::sync::Arc;
+use crate::inkling2::kv::KvPlane;
+use crate::kv_vmm::KvVmm;
 
 /// Block rows (anchor + mask rows) and the most drafts one round can verify.
 pub const B: usize = 8;
@@ -86,8 +88,8 @@ pub struct MtpDev {
 }
 
 pub struct MtpLane {
-    kc: Vec<CudaSlice<u16>>,
-    vc: Vec<CudaSlice<u16>>,
+    kc: Vec<KvPlane>,
+    vc: Vec<KvPlane>,
     cap: Vec<usize>,
     frnn: CudaSlice<u16>,
 }
@@ -251,15 +253,13 @@ impl MtpDev {
         [t[0], t[1], t[2], t[3]]
     }
 
-    pub fn new_lane(&self, dev: &Arc<CudaDevice>, max_ctx: usize) -> Result<MtpLane> {
+    pub(super) fn new_lane(&self, dev: &Arc<CudaDevice>, max_ctx: usize, mut pool: Option<&mut KvVmm>) -> Result<MtpLane> {
         let full = max_ctx.max(16).next_power_of_two();
         let (mut kc, mut vc, mut cap) = (Vec::new(), Vec::new(), Vec::new());
         for l in &self.layers {
             let c = if l.local { LOCAL_CAP.min(full.max(LOCAL_CAP)) } else { full.max(LOCAL_CAP) };
-            let mut a = dev.alloc_zeros::<u16>(c * 1024)?;
-            let mut b = dev.alloc_zeros::<u16>(c * 1024)?;
-            dev.memset_zeros(&mut a)?;
-            dev.memset_zeros(&mut b)?;
+            let backing = if l.local { None } else { pool.as_deref_mut() };
+            let (a, b) = KvPlane::pair(dev, c * 1024, backing)?;
             kc.push(a); vc.push(b); cap.push(c);
         }
         let mut frnn = dev.alloc_zeros::<u16>(D)?;
@@ -279,8 +279,8 @@ impl MtpDev {
         let one = |a: u64, b: u64, n: usize| if to_snap { d2d(b, a, n * 2) } else { d2d(a, b, n * 2) };
         for (l, x) in s.kv.iter().enumerate() {
             if let Some((k, v)) = x {
-                one(dp(&lane.kc[l]), dp(k), lane.kc[l].len())?;
-                one(dp(&lane.vc[l]), dp(v), lane.vc[l].len())?;
+                one(lane.kc[l].ptr(), dp(k), lane.kc[l].len())?;
+                one(lane.vc[l].ptr(), dp(v), lane.vc[l].len())?;
             }
         }
         one(dp(&lane.frnn), dp(&s.frnn), D)
@@ -319,7 +319,7 @@ impl MtpDev {
             let y = dp(&w.ycx) + (l * CHUNK * 2048 * 4) as u64;
             let x = dp(&w.mixb) + (l * CHUNK * D * 2) as u64;
             k.proj(&ly.kvctx, x, x, x, 1 << 30, 1 << 30, y, 2048, rows, 0)?;
-            ca.y[l] = y; ca.kn[l] = dp(&ly.k_norm_ctx); ca.kc[l] = dp(&lane.kc[l]); ca.vc[l] = dp(&lane.vc[l]);
+            ca.y[l] = y; ca.kn[l] = dp(&ly.k_norm_ctx); ca.kc[l] = lane.kc[l].ptr(); ca.vc[l] = lane.vc[l].ptr();
             ca.cap_mask[l] = (lane.cap[l] - 1) as u32;
         }
         k.launch("ink6_ctx_kv", (rows as u32, 3, 1), (256, 1, 1), 0,
@@ -380,7 +380,7 @@ impl MtpDev {
             let per = (ntot.div_ceil(SMAX).max(256)).div_ceil(32) * 32;
             let s = ntot.div_ceil(per);
             k.launch("ink6_dattn", (8, s as u32, 1), (256, 1, 1), 0,
-                     KArgs::new().v(dp(&w.qf)).v(dp(&lane.kc[l])).v(dp(&lane.vc[l])).v((lane.cap[l] - 1) as u32).v(dp(&w.bk)).v(dp(&w.bv))
+                     KArgs::new().v(dp(&w.qf)).v(lane.kc[l].ptr()).v(lane.vc[l].ptr()).v((lane.cap[l] - 1) as u32).v(dp(&w.bk)).v(dp(&w.bv))
                          .v(lo as i32).v(p as i32).v(per as i32).v(dp(&w.pm)).v(dp(&w.pl)).v(dp(&w.pacc)))?;
             k.launch("ink6_dattn_comb", (NH as u32, B as u32, 1), (128, 1, 1), 0,
                      KArgs::new().v(dp(&w.pm)).v(dp(&w.pl)).v(dp(&w.pacc)).v(s as i32).v(dp(&w.att)))?;
@@ -668,7 +668,7 @@ impl MtpDev {
                 let per = (ntot.div_ceil(SMAX).max(256)).div_ceil(32) * 32;
                 let s = ntot.div_ceil(per);
                 k.launch("ink6_dattn", (8, s as u32, 1), (256, 1, 1), 0,
-                         KArgs::new().v(qf).v(dp(&lane.kc[li])).v(dp(&lane.vc[li])).v((lane.cap[li] - 1) as u32).v(bk).v(bv)
+                         KArgs::new().v(qf).v(lane.kc[li].ptr()).v(lane.vc[li].ptr()).v((lane.cap[li] - 1) as u32).v(bk).v(bv)
                              .v(lo as i32).v(r.p as i32).v(per as i32).v(dp(&b.pm)).v(dp(&b.pl)).v(dp(&b.pacc)))?;
                 k.launch("ink6_dattn_comb", (NH as u32, B as u32, 1), (128, 1, 1), 0,
                          KArgs::new().v(dp(&b.pm)).v(dp(&b.pl)).v(dp(&b.pacc)).v(s as i32).v(dp(&b.att) + (l * B * NH * 128 * 2) as u64))?;

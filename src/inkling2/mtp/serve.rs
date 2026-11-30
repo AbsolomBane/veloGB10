@@ -70,9 +70,10 @@ impl Ctl {
 pub struct SpecState { sp: Spec, o: SpecOpts, pol: Vec<Policy>, ctl: Ctl }
 
 impl SpecState {
-    pub fn new(g: &GpuModel, pack: &super::super::pack::Inkling2Pack, ws: &mut Work, lanes: usize, max_ctx: usize, o: SpecOpts)
-               -> anyhow::Result<SpecState> {
-        let sp = Spec::new(g, pack, ws, lanes, max_ctx)?;
+    pub(in crate::inkling2) fn new(g: &GpuModel, pack: &super::super::pack::Inkling2Pack, ws: &mut Work,
+                                  lanes: usize, max_ctx: usize, o: SpecOpts, pool: Option<&mut crate::kv_vmm::KvVmm>)
+                                  -> anyhow::Result<SpecState> {
+        let sp = Spec::new_with_pool(g, pack, ws, lanes, max_ctx, pool)?;
         Ok(SpecState { sp, o, pol: (0..lanes).map(|_| Policy::new(31.0, 2.5, 12.0, o.max_drafts)).collect(), ctl: Ctl::new() })
     }
     /// A lane takes a new request: its count policy restarts from the lane's learned costs.

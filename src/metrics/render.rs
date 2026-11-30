@@ -438,12 +438,12 @@ pub fn render(engine_alive: bool) -> String {
     o.push_str(&format!("velogb10_kv_spill_bytes {}\n", KV_SPILL_BYTES.load(Relaxed)));
     o.push_str(&format!("velogb10_kv_spill_tokens_recompute_saved_total {}\n", KV_SPILL_SAVED.load(Relaxed)));
     {
-        // KVPOOL (veloGB10 #43): the shared KV page pool behind the EXL3 position planes (--kv-pool).
+        // KVPOOL (veloGB10 #43): the shared KV page pool behind the served model's position planes (--kv-pool).
         use std::sync::atomic::Ordering::Relaxed as R;
-        o.push_str("# HELP velogb10_kv_vmm_mode what backs the EXL3 position planes: 0 = the standard per-lane allocation, 1 = --kv-pool full, 2 = --kv-pool lazy\n");
+        o.push_str("# HELP velogb10_kv_vmm_mode what backs the served model's position planes: 0 = the standard per-lane allocation, 1 = --kv-pool full, 2 = --kv-pool lazy\n");
         o.push_str(&format!("velogb10_kv_vmm_mode {}\n", crate::kv_vmm::engaged()));
-        o.push_str("# HELP velogb10_kv_vmm_fallback an asked-for --kv-pool that does not run here: 1 with the reason (tp = a TP rank, model = the model is not served by pool-backed planes)\n");
-        for (i, why) in [(1u64, "tp"), (2, "model")] {
+        o.push_str("# HELP velogb10_kv_vmm_fallback an asked-for --kv-pool that does not run here: 1 with the reason (tp = a TP rank, model = unsupported model, lazy_unsupported = the engine supports Full only)\n");
+        for (i, why) in [(1u64, "tp"), (2, "model"), (3, "lazy_unsupported")] {
             o.push_str(&format!("velogb10_kv_vmm_fallback{{reason=\"{why}\"}} {}\n", (crate::kv_vmm::fallback_reason() == i) as u8));
         }
         o.push_str("# HELP velogb10_kv_vmm_bytes the shared KV pool: pool = physical pages, mapped = pages under lane rows now, reserved = address space\n");
