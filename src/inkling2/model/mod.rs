@@ -25,6 +25,7 @@
 pub mod prefix;
 pub mod probe;
 pub mod probe_s7;
+mod lazy;
 pub mod serve;
 
 use super::config::Inkling2Config;
@@ -160,6 +161,12 @@ pub struct Lane {
     cap: Vec<usize>,
     /// per slot: k-in, v-in, attn-out, mlp-out conv input rings [32][C]
     ring: Vec<[CudaSlice<f32>; 4]>,
+}
+
+impl Lane {
+    fn pooled_planes(&self) -> impl Iterator<Item = super::kv::PoolPlane> + '_ {
+        super::kv::pooled_planes(&self.kc, &self.vc, &self.cap)
+    }
 }
 
 /// A row segment of one call.

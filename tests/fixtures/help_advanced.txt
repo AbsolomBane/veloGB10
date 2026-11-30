@@ -113,8 +113,8 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
 
   KV / PREFIX CACHE
     --kv-mirror-budget <N>             packed-KV mirror budget (positions)  [32768]
-    --kv-pool <off|full|lazy>          Single-box EXL3 and stock GPU Inkling-2: use CUDA virtual memory for per-lane position planes. off = standard per-lane allocation. full = map every page at boot (EXL3 position planes or Inkling-2 full-attention K/V, including the drafter when enabled). lazy = map on demand from --kv-pool-gb on EXL3 only; it can evict idle lanes and ends a running lane with finish=length if the pool cannot grow it. Unsupported models or modes and TP ranks use the standard allocation with one notice (velogb10_kv_vmm_fallback). Contributed by @AbsolomBane (veloGB10 #43), docs/KV_POOL.md  [off]
-    --kv-pool-gb <N>                   EXL3 --kv-pool lazy only: size of the shared physical page pool in GB (decimal GB, as the boot fit line; a whole number). Default unset = large enough for every lane's full window (no saving); e.g. 30 holds ~1.6M positions of a Flash-Next 3.05 model shared by 8 lanes of 1M  [unset]
+    --kv-pool <off|full|lazy>          Single-box EXL3 and stock GPU Inkling-2: use CUDA virtual memory for per-lane position planes. off = standard per-lane allocation. full = map every page at boot (EXL3 position planes or Inkling-2 full-attention K/V, including the drafter when enabled). lazy = map on demand from --kv-pool-gb (required for Inkling-2; up to four lanes); it can evict idle lanes and ends a running lane with finish=length if the pool cannot grow it. Unsupported models and TP ranks use the standard allocation with one notice (velogb10_kv_vmm_fallback). Contributed by @AbsolomBane (veloGB10 #43), docs/KV_POOL.md  [off]
+    --kv-pool-gb <N>                   Size of the shared physical page pool for --kv-pool lazy (whole decimal GB). Required on Inkling-2. On EXL3, unset allocates enough for every lane's full window  [unset]
     --next-turn-chunk <N>              --next-turn-prefill: rows per background prefill chunk - the longest a request that arrives during a background pass waits (about 0.2-0.3 s at 512 on Flash-Next at TP=1)  [512]
     --next-turn-delay-ms <N>           --next-turn-prefill: a background pass starts only this long after the reply went out with the box idle all along, so an agent that sends its next request at once (a fast tool) never waits behind a pass (its request then reads the reply itself, as without the flag)  [150]
     --next-turn-prefill <on|off|inline>
@@ -500,7 +500,7 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
 
   LOADING / MEMORY
     --dequant-at-load                  dequantize weights at load  [off]
-    --fit-floor-gb <N>                 EXL3 serve fit: the free memory (GB) the boot plan keeps after weights, tables, lanes and the KV pool. Default 20 (the serving-headroom bar); never below --mem-watchdog-gb  [20] (per box)
+    --fit-floor-gb <N>                 EXL3 and Inkling-2 Lazy serve fit: the free memory (GB) the boot plan keeps after weights, tables, lanes and the KV pool. Default 20 (the serving-headroom bar); never below --mem-watchdog-gb  [20] (per box)
     --load-force <1|unsafe>            bypass the load memory guard (unsafe = also on qwen4_exp)  [off]
     --load-pipe-cap-gb <N>             load pipeline cap (GB)  [built-in]
     --load-sync-upload                 load: synchronous uploads  [off]

@@ -76,10 +76,6 @@ pub fn setup(args: &[String], model_dir: &str) -> Result<Setup> {
     let dir = Path::new(model_dir);
     let mut notices = Vec::new();
     let lanes_requested: usize = arg("--max-batch").map(|s| s.parse()).transpose().context("--max-batch")?.unwrap_or(DEFAULT_LANES);
-    let lanes = lanes_requested.clamp(1, MAX_LANES);
-    if lanes != lanes_requested {
-        notices.push(format!("--max-batch {lanes_requested}: the Inkling-2 server runs at most {MAX_LANES} requests at once; booting with {lanes} lanes, further requests wait in the queue (none is rejected)"));
-    }
     let window = trained_window(dir).unwrap_or(DEFAULT_CTX);
     let asked_ctx: usize = arg("--max-seq-len").map(|s| s.parse()).transpose().context("--max-seq-len")?.unwrap_or(DEFAULT_CTX);
     let max_seq_len = asked_ctx.min(window);
@@ -88,6 +84,11 @@ pub fn setup(args: &[String], model_dir: &str) -> Result<Setup> {
     // S-INK2-TP2 + Velo-Fabric TP3/TP6/TP8: TP1 / TP2 / TP3 / TP4 / TP6 / TP8; another count boots on the nearest one below it (AGENTS 1b-bis item 8)
     let tp = match tp_asked { 0 | 1 => 1, 2 => 2, 3 => 3, 4 | 5 => 4, 6 | 7 => 6, _ => 8 };
     if tp != tp_asked.max(1) { notices.push(format!("--tp {tp_asked}: the Inkling-2 model splits over 1, 2, 3, 4, 6 or 8 GB10s (24 query / 8 KV heads, 1152 MoE channels); serving TP={tp}")); }
+    let lane_limit = if tp == 1 && crate::kv_vmm::requested_mode() == Some(crate::kv_vmm::Mode::Lazy) { 4 } else { MAX_LANES };
+    let lanes = lanes_requested.clamp(1, lane_limit);
+    if lanes != lanes_requested {
+        notices.push(format!("--max-batch {lanes_requested}: the Inkling-2 server runs at most {lane_limit} requests at once; booting with {lanes} lanes, further requests wait in the queue"));
+    }
     let mtp = crate::opts::lookup("mtp").and_then(crate::opts::get).or_else(|| arg("--mtp")).unwrap_or_else(|| "auto".into());
     if !matches!(mtp.as_str(), "off" | "0" | "false" | "none") && !dir.join("mtp.safetensors").exists() {
         notices.push(format!("--mtp {mtp}: this pack has no mtp.safetensors (the bundled drafter); decoding is plain (no speculation)"));
@@ -143,7 +144,6 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     } else {
         crate::inkling2::model::serve::GpuForward::start(Path::new(model_dir), su.lanes, su.settings.max_seq_len, tc, su.prefix_on, sp, spec, su.settings.image_max_tokens)?
     };
-    crate::kv_vmm::note_inkling_full_only();
     serve_with(args, model_dir, Arc::new(fwd))
 }
 

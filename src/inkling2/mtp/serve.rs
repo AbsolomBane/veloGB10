@@ -91,14 +91,19 @@ impl SpecState {
     pub fn new_snap(&self, g: &GpuModel, li: usize) -> anyhow::Result<super::gpu::MtpSnap> { self.sp.dev.new_snap(&g.dev, &self.sp.lanes[li]) }
     pub fn snap_save(&self, _g: &GpuModel, li: usize, s: &mut super::gpu::MtpSnap) -> anyhow::Result<()> { self.sp.dev.snap_copy(&self.sp.lanes[li], s, true) }
     pub fn snap_restore(&self, _g: &GpuModel, li: usize, s: &super::gpu::MtpSnap) -> anyhow::Result<()> { self.sp.dev.snap_copy(&self.sp.lanes[li], s, false) }
+    pub(in crate::inkling2) fn pooled_planes(&self, lane: usize) -> impl Iterator<Item = crate::inkling2::kv::PoolPlane> + '_ {
+        self.sp.lanes[lane].pooled_planes()
+    }
+
     /// One decode iteration over the decoding lanes `rows`: a speculative round, or (controller) a plain step through
     /// the same verify entry. Emits the tokens and finishes requests.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn step(&mut self, g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], act: &mut [Option<Active>], rows: &[usize], v: usize, eos: &[u32])
+    pub(crate) fn step(&mut self, g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], act: &mut [Option<Active>], rows: &[usize], v: usize, eos: &[u32],
+                       preflight: &mut dyn FnMut(usize, usize) -> anyhow::Result<bool>)
                 -> anyhow::Result<()> {
         let spec = self.o.force || self.ctl.decide(rows.len());
         let t0 = std::time::Instant::now();
-        let tokens = round(g, ws, lanes, &mut self.sp, &mut self.pol, act, rows, self.o, spec, v, eos)?;
+        let tokens = round(g, ws, lanes, &mut self.sp, &mut self.pol, act, rows, self.o, spec, v, eos, preflight)?;
         self.ctl.learn(rows.len(), spec, tokens, t0.elapsed().as_secs_f64() * 1e3);
         Ok(())
     }
@@ -106,7 +111,7 @@ impl SpecState {
 
 #[allow(clippy::too_many_arguments)]
 fn round(g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], sp: &mut Spec, pol: &mut [Policy], act: &mut [Option<Active>], rows: &[usize],
-         o: SpecOpts, spec: bool, v: usize, eos: &[u32]) -> anyhow::Result<usize> {
+         o: SpecOpts, spec: bool, v: usize, eos: &[u32], preflight: &mut dyn FnMut(usize, usize) -> anyhow::Result<bool>) -> anyhow::Result<usize> {
     let t0 = std::time::Instant::now();
     let cap = (ROWS / rows.len()).min(LANE_ROWS).saturating_sub(1).min(o.max_drafts);
     // 1. drafts
@@ -142,6 +147,13 @@ fn round(g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], sp: &mut Spec, pol: &m
     // 2. one verify forward
     let mut toks_l: Vec<Vec<u32>> = Vec::with_capacity(rows.len());
     for (k, &i) in rows.iter().enumerate() {
+        let chosen = plan[k].0;
+        if chosen > 0 && !preflight(i, lanes[i].pos + 1 + chosen)? {
+            if crate::boot_report::debug() {
+                crate::rprintln!("inkling2 KV pool: lane {i} verify at {} with {chosen} drafts could not grow; verifying anchor only", lanes[i].pos);
+            }
+            plan[k] = (0, Vec::new(), Vec::new());
+        }
         let c = plan[k].0;
         let mut t = vec![act[i].as_ref().unwrap().next];
         t.extend_from_slice(&plan[k].1[..c]);

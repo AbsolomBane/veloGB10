@@ -60,33 +60,28 @@ pub fn mode_from_opts() -> Option<Mode> {
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 /// Set once a process knows it is a TP rank (the builder and the TP load both say so, before any plane exists).
 static TP_ROLE: AtomicBool = AtomicBool::new(false);
-/// Inkling-2 can use Full, but its scheduler does not support Lazy.
-static INKLING_FULL_ONLY: AtomicBool = AtomicBool::new(false);
 /// What backs this process's position planes (0 = stock allocation, 1 = full pool, 2 = lazy pool).
 static ENGAGED: AtomicU64 = AtomicU64::new(0);
-/// Why an asked-for pool is not running: 0 = no fallback, 1 = TP, 2 = unsupported model, 3 = unsupported Lazy.
+/// Why an asked-for pool is not running: 0 = no fallback, 1 = TP, 2 = unsupported model.
 static FALLBACK: AtomicU64 = AtomicU64::new(0);
 
 /// This process is a TP rank: an asked-for pool falls back to the stock allocation.
 pub fn note_tp_role() { TP_ROLE.store(true, Relaxed); }
-pub(crate) fn note_inkling_full_only() { INKLING_FULL_ONLY.store(true, Relaxed); }
 /// The engine built the pool behind its position planes.
 pub fn note_engaged(m: Mode) { ENGAGED.store(if m == Mode::Lazy { 2 } else { 1 }, Relaxed); }
 /// 0 = stock, 1 = full, 2 = lazy: what backs the planes now (the `velogb10_kv_vmm_mode` gauge).
 pub fn engaged() -> u64 { ENGAGED.load(Relaxed) }
-/// 0 none, 1 tp, 2 model, 3 lazy_unsupported (the `velogb10_kv_vmm_fallback` gauge's reason).
+/// 0 none, 1 tp, 2 model (the `velogb10_kv_vmm_fallback` gauge's reason).
 pub fn fallback_reason() -> u64 { FALLBACK.load(Relaxed) }
 
 /// The bind-time line of an asked-for pool that is not running (None = nothing to say). Pure, for the tests.
-pub fn fallback_line(asked: Option<Mode>, engaged: u64, tp: bool, inkling_full_only: bool) -> Option<(u64, String)> {
+pub fn fallback_line(asked: Option<Mode>, engaged: u64, tp: bool) -> Option<(u64, String)> {
     let m = asked?;
     if engaged != 0 { return None; }
     let name = if m == Mode::Lazy { "lazy" } else { "full" };
     Some(if tp {
         (1, format!("--kv-pool {name} asked on a TP rank: served with the standard per-lane KV allocation (the shared pool \
                      runs on one box only so far: a full pool would end a lane on one rank only); /metrics velogb10_kv_vmm_fallback"))
-    } else if inkling_full_only && m == Mode::Lazy {
-        (3, "--kv-pool lazy asked for Inkling-2: served with the standard per-lane KV allocation (Inkling-2 supports --kv-pool full on TP1); /metrics velogb10_kv_vmm_fallback".into())
     } else {
         (2, format!("--kv-pool {name} asked, but this model does not support pool-backed position planes: served \
                      with its standard KV allocation; /metrics velogb10_kv_vmm_fallback"))
@@ -100,7 +95,7 @@ fn claim_fallback(fallback: &AtomicU64, reason: u64) -> bool {
 /// Called once when the HTTP API binds (every server): the notice and the gauge for an asked-for pool that is not
 /// running here. Never refuses (AGENTS 1b-bis(8)).
 pub fn bind_notice() {
-    if let Some((why, line)) = fallback_line(requested_mode(), engaged(), TP_ROLE.load(Relaxed), INKLING_FULL_ONLY.load(Relaxed)) {
+    if let Some((why, line)) = fallback_line(requested_mode(), engaged(), TP_ROLE.load(Relaxed)) {
         if claim_fallback(&FALLBACK, why) { crate::boot_report::notice(&line); }
     }
 }
@@ -374,24 +369,23 @@ mod tests {
         assert_eq!((o.def, o.ty, o.scope), ("off", Ty::Choice(&["off", "full", "lazy"]), Scope::Spmd));
         assert_eq!(crate::opt!("kv-pool-gb").def().def, "unset");
         assert_eq!(crate::opt!("fit-floor-gb").def().def, "20");
-        assert_eq!(fallback_line(None, 0, true, false), None, "not asked: nothing to say");
-        assert_eq!(fallback_line(Some(Mode::Lazy), 2, false, false), None, "running: nothing to say");
-        let (why, line) = fallback_line(Some(Mode::Lazy), 0, true, false).unwrap();
+        assert_eq!(fallback_line(None, 0, true), None, "not asked: nothing to say");
+        assert_eq!(fallback_line(Some(Mode::Lazy), 2, false), None, "running: nothing to say");
+        let (why, line) = fallback_line(Some(Mode::Lazy), 0, true).unwrap();
         assert_eq!(why, 1);
         assert!(line.starts_with("--kv-pool lazy asked on a TP rank: served with the standard per-lane KV allocation"), "{line}");
-        let (why, line) = fallback_line(Some(Mode::Full), 0, false, false).unwrap();
+        let (why, line) = fallback_line(Some(Mode::Full), 0, false).unwrap();
         assert_eq!(why, 2);
         assert!(line.contains("does not support pool-backed position planes"), "{line}");
     }
     #[test]
-    fn inkling_full_or_one_fallback_notice() {
-        assert_eq!(fallback_line(Some(Mode::Full), 1, false, true), None);
-        let (why, line) = fallback_line(Some(Mode::Lazy), 0, false, true).unwrap();
-        assert_eq!(why, 3);
-        assert!(line.contains("Inkling-2 supports --kv-pool full on TP1"), "{line}");
+    fn fallback_notice_is_emitted_once() {
+        assert_eq!(fallback_line(Some(Mode::Full), 1, false), None);
+        assert_eq!(fallback_line(Some(Mode::Lazy), 2, false), None);
         for mode in [Mode::Full, Mode::Lazy] {
-            assert_eq!(fallback_line(Some(mode), 0, true, true).unwrap().0, 1);
+            assert_eq!(fallback_line(Some(mode), 0, true).unwrap().0, 1);
         }
+        let why = 1;
         let emitted = AtomicU64::new(0);
         assert!(claim_fallback(&emitted, why));
         assert!(!claim_fallback(&emitted, why));

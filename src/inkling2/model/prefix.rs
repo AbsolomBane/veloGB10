@@ -17,7 +17,7 @@ use anyhow::{ensure, Result};
 use cudarc::driver::{sys, CudaSlice, DeviceSlice};
 
 /// Rows of the sliding window kept per sliding slot.
-const WIN: usize = 1024;
+pub(super) const WIN: usize = 1024;
 /// Bytes of one K (or V) cache row of slot `slot` (8 heads x 128 x f16 at TP1; the rank's KV heads under TP).
 fn rowb(lane: &Lane, slot: usize) -> usize { lane.kc[slot].len() / lane.cap[slot] * 2 }
 

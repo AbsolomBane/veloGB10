@@ -40,3 +40,20 @@ impl KvPlane {
         }
     }
 }
+
+/// One VMM reservation with its logical position stride.
+#[derive(Clone, Copy)]
+pub(super) struct PoolPlane {
+    pub(super) addr: u64,
+    pub(super) row_bytes: usize,
+}
+
+pub(super) fn pooled_planes<'a>(kc: &'a [KvPlane], vc: &'a [KvPlane], caps: &'a [usize])
+                                -> impl Iterator<Item = PoolPlane> + 'a {
+    kc.iter().zip(vc).zip(caps).flat_map(|((k, v), &cap)| {
+        [k, v].into_iter().filter_map(move |plane| match plane {
+            KvPlane::Vmm { addr, len } => Some(PoolPlane { addr: *addr, row_bytes: len / cap * std::mem::size_of::<u16>() }),
+            KvPlane::Device(_) => None,
+        })
+    })
+}

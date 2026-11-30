@@ -67,7 +67,7 @@ fn full_pool_worker_cleanup() -> Result<()> {
     state.pool.as_mut().unwrap().seal();
     let (tx, rx) = channel();
     drop(tx);
-    std::thread::spawn(move || worker(state, rx, Vec::new(), false)).join().expect("worker returned with the channel closed");
+    std::thread::spawn(move || worker(state, rx, Vec::new(), false, None)).join().expect("worker returned with the channel closed");
     assert_mapping(&dev, addr, false)?;
     crate::reprintln!("worker return: VMM views released");
 

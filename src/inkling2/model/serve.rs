@@ -15,6 +15,7 @@ use super::super::serve::forward::{End, Forward, Job};
 use super::super::vision::gpu::VisionGpu;
 use super::super::vision::serve::{TowerCache, VisionReq};
 use super::super::serve::metrics as mt;
+use super::lazy::{admission_extent, requested_bytes, Fit, Layout, LazyKv};
 use super::prefix::{Entry, Snap};
 use crate::inkling2::mtp::gpu::MtpSnap;
 use super::{GpuModel, Lane, Seg, Work, CHUNK};
@@ -22,10 +23,12 @@ use anyhow::{anyhow, Result};
 use cudarc::driver::sys;
 
 use crate::kv_vmm::{self, KvVmm, Mode};
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub(crate) enum Ev { Tok(u32), Done(Result<End>) }
 
@@ -143,6 +146,9 @@ impl GpuForward {
     #[allow(clippy::too_many_arguments)]
     pub fn start(dir: &Path, lanes: usize, max_ctx: usize, decode_tc: bool, prefix_on: bool, attn_single_pass: bool,
                  spec: Option<crate::inkling2::mtp::serve::SpecOpts>, image_max_tokens: usize) -> Result<GpuForward> {
+        if kv_vmm::requested_mode() == Some(Mode::Lazy) {
+            requested_bytes(Mode::Lazy, kv_vmm::pool_bytes_from_opts())?;
+        }
         let dev = cudarc::driver::CudaDevice::new(0).map_err(|e| anyhow!("CudaDevice::new(0): {e:?}"))?;
         super::allocation_sample(&dev, "before-weights", None);
         let g = GpuModel::load(dir, &dev)?;
@@ -168,9 +174,17 @@ impl GpuForward {
         g.attn_single_pass = attn_single_pass;
         let ws = g.new_work()?;
         super::allocation_sample(&dev, "target-work", None);
-        let pool = if g.rank.is_solo() && kv_vmm::requested_mode() == Some(Mode::Full) {
+        let mode = if g.rank.is_solo() { kv_vmm::requested_mode() } else { None };
+        let mut fit = None;
+        let pool = if let Some(mode) = mode {
+            let bytes = requested_bytes(mode, kv_vmm::pool_bytes_from_opts())?;
+            if let Some(bytes) = bytes {
+                let plan = Fit::new(&g, lanes, max_ctx, spec.is_some(), prefix_on, vis.as_ref().map(|_| image_max_tokens));
+                plan.check(Some(bytes))?;
+                fit = Some(plan);
+            }
             dev.bind_to_thread()?;
-            Some(KvVmm::new(Mode::Full, dev.ordinal(), None)?)
+            Some(KvVmm::new(mode, dev.ordinal(), bytes)?)
         } else { None };
         let mut state = WorkerState { ws, lanes: Vec::with_capacity(lanes), spec: None, vis, pool, g };
         for i in 0..lanes {
@@ -197,20 +211,32 @@ impl GpuForward {
             }
             None => None,
         };
+        let layout = if let Some(fit) = fit {
+            let planes = state.lanes.iter().enumerate().map(|(i, lane)| {
+                let mut planes: Vec<_> = lane.pooled_planes().collect();
+                if let Some(spec) = state.spec.as_ref() { planes.extend(spec.pooled_planes(i)); }
+                planes
+            }).collect();
+            let mut kv = LazyKv::new(Layout::new(max_ctx, planes), state.pool.as_mut().unwrap(), &dev);
+            kv.boot()?;
+            fit.check(None)?;
+            Some(kv.layout)
+        } else { None };
         super::allocation_sample(&dev, "ready", None);
         let vision = state.vis.is_some();
         let pool_stats = state.pool.as_mut().map(|pool| {
             pool.seal();
-            (pool.pool_bytes(), pool.mapped_bytes(), pool.reserved_bytes())
+            (pool.mode(), pool.pool_bytes(), pool.mapped_bytes(), pool.reserved_bytes())
         });
-        std::thread::Builder::new().name("inkling2-gpu".into()).spawn(move || worker(state, rx, eos2, prefix_on))?;
-        if let Some((physical, mapped, reserved)) = pool_stats {
+        std::thread::Builder::new().name("inkling2-gpu".into()).spawn(move || worker(state, rx, eos2, prefix_on, layout))?;
+        if let Some((mode, physical, mapped, reserved)) = pool_stats {
             kv_vmm::POOL_BYTES.store(physical as u64, Ordering::Relaxed);
             kv_vmm::MAPPED_BYTES.store(mapped as u64, Ordering::Relaxed);
             kv_vmm::RESERVED_BYTES.store(reserved as u64, Ordering::Relaxed);
-            kv_vmm::note_engaged(Mode::Full);
+            kv_vmm::note_engaged(mode);
+            let name = if mode == Mode::Lazy { "lazy" } else { "full" };
             crate::boot_report::notice(&format!(
-                "inkling2 KV pool full: {physical} physical bytes, {mapped} mapped bytes, {reserved} reserved address bytes"
+                "inkling2 KV pool {name}: {physical} physical bytes, {mapped} mapped bytes, {reserved} reserved address bytes"
             ));
         }
         Ok(GpuForward { tx: Mutex::new(tx), eos, vision, name })
@@ -244,8 +270,37 @@ impl Forward for GpuForward {
 /// Rows per prefill chunk while other lanes are decoding (they wait one chunk, never a whole prompt).
 const INTERLEAVE_CHUNK: usize = 512;
 
-fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: bool) {
-    let WorkerState { g, ws, lanes, spec, vis, .. } = &mut state;
+// Once a request has a free lane but lacks physical pages, bound how long it may wait.
+const POOL_WAIT: Duration = Duration::from_secs(30);
+
+struct Pending { req: Req, since: Option<Instant> }
+
+fn retire_prefix(entry: &mut Option<Entry>, spare: &mut Option<(Snap, Option<MtpSnap>)>) {
+    if let Some(e) = entry.take() { *spare = Some((e.snap, e.mtp)); }
+}
+
+fn ensure_with_eviction(kv: &mut LazyKv<'_>, lane: usize, end: usize, busy: &[bool], cache: &mut [Option<Entry>],
+                        spare: &mut [Option<(Snap, Option<MtpSnap>)>]) -> Result<bool> {
+    if kv.ensure(lane, end)? { return Ok(true); }
+    for i in kv.victims(busy, lane) {
+        if cache[i].as_ref().is_some_and(|e| e.toks.len() > kv.floor()) {
+            retire_prefix(&mut cache[i], &mut spare[i]);
+        }
+        if kv.trim(i, 0)? { kv_vmm::EVICTIONS.fetch_add(1, Ordering::Relaxed); }
+        if kv.ensure(lane, end)? { return Ok(true); }
+    }
+    Ok(false)
+}
+
+fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: bool, layout: Option<Layout>) {
+    if let Err(e) = run_worker(&mut state, rx, eos, prefix_on, layout) {
+        crate::reprintln!("inkling2 KV pool worker stopped: {e:#}");
+    }
+}
+
+fn run_worker(state: &mut WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: bool, layout: Option<Layout>) -> Result<()> {
+    let WorkerState { g, ws, lanes, spec, vis, pool } = state;
+    let mut lazy = layout.map(|layout| LazyKv::new(layout, pool.as_mut().unwrap(), &g.dev));
     let g: &GpuModel = g;
     if spec.is_some() { mt::set(&mt::SPEC_ON, 1); }
     let mut tcache = TowerCache::new(TOWER_CACHE_BYTES);
@@ -260,29 +315,69 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
     // prefills chunk by chunk between other lanes' steps)
     let mut limg: Vec<Vec<(usize, usize, cudarc::driver::CudaSlice<f32>)>> = (0..n).map(|_| Vec::new()).collect();
     let v = g.vocab();
+    let mut pending = VecDeque::<Pending>::new();
     loop {
-        // admit
-        let busy = act.iter().any(|a| a.is_some());
-        let mut incoming: Vec<Req> = Vec::new();
-        if !busy {
-            match rx.recv() { Ok(r) => incoming.push(r), Err(_) => return }
+        if let Some(kv) = lazy.as_mut() {
+            for i in 0..n {
+                if act[i].is_none() {
+                    let prefix = cache[i].as_ref().map_or(0, |e| e.toks.len());
+                    kv.trim(i, prefix)?;
+                }
+            }
         }
-        while act.iter().filter(|a| a.is_none()).count() > incoming.len() {
-            match rx.try_recv() { Ok(r) => incoming.push(r), Err(_) => break }
+        // Keep the queue bounded by the current free-lane count. A pool-blocked head retries
+        // after another scheduler step. The worker only sleeps on recv with no active or pending jobs.
+        let free_count = act.iter().filter(|a| a.is_none()).count();
+        if free_count == n && pending.is_empty() {
+            match rx.recv() {
+                Ok(req) => pending.push_back(Pending { req, since: None }),
+                Err(_) => return Ok(()),
+            }
         }
-        for req in incoming {
-            let lane_ctx = lanes[0].max_ctx;
-            if req.prompt.is_empty() || req.prompt.len() >= lane_ctx {
-                let _ = req.out.send(Ev::Done(Err(anyhow!("prompt of {} tokens does not fit the served context {lane_ctx}", req.prompt.len()))));
+        while free_count > pending.len() {
+            match rx.try_recv() {
+                Ok(req) => pending.push_back(Pending { req, since: None }),
+                Err(_) => break,
+            }
+        }
+        while let Some(Pending { req, since }) = pending.pop_front() {
+            if req.cancel.load(Ordering::Relaxed) {
+                let _ = req.out.send(Ev::Done(Ok(End::Stop)));
                 continue;
             }
+            if since.is_some_and(|t| t.elapsed() >= POOL_WAIT) {
+                let _ = req.out.send(Ev::Done(Err(anyhow!("Inkling-2 KV pool admission timed out waiting for {} prompt rows", req.prompt.len()))));
+                continue;
+            }
+            let lane_ctx = lanes[0].max_ctx;
+            let Some(end) = admission_extent(req.prompt.len(), lane_ctx) else {
+                let _ = req.out.send(Ev::Done(Err(anyhow!("prompt of {} tokens does not fit the served context {lane_ctx}", req.prompt.len()))));
+                continue;
+            };
             let free: Vec<usize> = (0..n).filter(|&i| act[i].is_none()).collect();
             // a free lane whose saved prompt is a strict prefix of this one (longest), else the least recently used
             let hit = free.iter().copied().filter_map(|i| {
-                cache[i].as_ref().filter(|e| e.toks.len() < req.prompt.len() && req.prompt.starts_with(&e.toks)
+                cache[i].as_ref().filter(|e| lazy.as_ref().is_none_or(|kv| kv.covers(i, e.toks.len()))
+                                          && e.toks.len() < req.prompt.len() && req.prompt.starts_with(&e.toks)
                                           && img_sig(req.vision.as_deref(), e.toks.len()) == e.img).map(|e| (e.toks.len(), i))
             }).max();
             let li = match hit { Some((_, i)) => i, None => *free.iter().min_by_key(|&&i| (cache[i].is_some(), last_use[i])).unwrap() };
+            if let Some(kv) = lazy.as_mut() {
+                if !kv.fits_alone(li, end) {
+                    let _ = req.out.send(Ev::Done(Err(anyhow!("Inkling-2 KV pool cannot fit {} prompt tokens plus one decode row with the idle lane floors", req.prompt.len()))));
+                    continue;
+                }
+                let busy: Vec<_> = act.iter().map(Option::is_some).collect();
+                if !ensure_with_eviction(kv, li, end, &busy, &mut cache, &mut spare)? {
+                    anyhow::ensure!(busy.iter().any(|&active| active), "Inkling-2 KV pool could not reclaim enough room with every lane idle");
+                    let since = since.unwrap_or_else(|| {
+                        kv_vmm::WAITS.fetch_add(1, Ordering::Relaxed);
+                        Instant::now()
+                    });
+                    pending.push_front(Pending { req, since: Some(since) });
+                    break;
+                }
+            }
             tick += 1;
             last_use[li] = tick;
             let mut pf = 0usize;
@@ -309,7 +404,11 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
                 }
             }
             // the lane now runs another prompt: its saved entry (if any) is no longer backed by its full-attention cache
-            if let Some(e) = cache[li].take() { spare[li] = Some((e.snap, e.mtp)); }
+            retire_prefix(&mut cache[li], &mut spare[li]);
+            if let Some(kv) = lazy.as_mut() {
+                // A shorter miss can reuse these VAs without keeping the retired prompt's suffix.
+                kv.trim(li, end)?;
+            }
             lanes[li].pos = pf;
             if let Some(s) = spec.as_mut() { s.admit(li); }
             act[li] = Some(Active { req, gen: 0, next: 0, step: 1, pf });
@@ -321,6 +420,9 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
             let a = act[li].as_mut().unwrap();
             let (i0, len) = (a.pf, a.req.prompt.len());
             let m = (len - i0).min(chunk);
+            if let Some(kv) = lazy.as_mut() {
+                anyhow::ensure!(kv.ensure(li, lanes[li].pos + m)?, "Inkling-2 prefill chunk exceeded its admitted KV extent");
+            }
             let last = i0 + m == len;
             let outr = [m - 1];
             let img: Vec<(usize, usize, u64)> = limg[li].iter().map(|(s0, n, b)| (*s0, *n, super::super::gpu::dp(b))).collect();
@@ -359,19 +461,43 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
                 Err(e) => {
                     tp_fatal(g, &e);
                     cache[li] = None;
+                    let fatal = lazy.is_some().then(|| anyhow!("Inkling-2 prefill failed: {e:#}"));
                     if let Some(a) = act[li].take() { let _ = a.req.out.send(Ev::Done(Err(e))); }
+                    if let Some(e) = fatal { return Err(e); }
                 }
             }
         }
         // one decode step over every lane whose prompt is in
-        let rows: Vec<usize> = (0..n).filter(|&i| act[i].as_ref().is_some_and(|a| a.pf == a.req.prompt.len())).collect();
+        let mut rows: Vec<usize> = (0..n).filter(|&i| act[i].as_ref().is_some_and(|a| a.pf == a.req.prompt.len())).collect();
+        if rows.is_empty() { continue; }
+        let mut busy = Vec::new();
+        if let Some(kv) = lazy.as_mut() {
+            busy.extend(act.iter().map(Option::is_some));
+            let mut ready = Vec::with_capacity(rows.len());
+            for i in rows {
+                if ensure_with_eviction(kv, i, lanes[i].pos + 1, &busy, &mut cache, &mut spare)? {
+                    ready.push(i);
+                } else {
+                    busy[i] = false;
+                    kv_vmm::LENGTH_ENDS.fetch_add(1, Ordering::Relaxed);
+                    let a = act[i].take().unwrap();
+                    let _ = a.req.out.send(Ev::Done(Ok(End::Length)));
+                }
+            }
+            rows = ready;
+        }
         if rows.is_empty() { continue; }
         if let Some(s) = spec.as_mut() {
             // speculative round (or a plain step through the same verify entry, when the controller says so)
-            if let Err(e) = s.step(g, ws, lanes, &mut act, &rows, v, &eos) {
+            let mut preflight = |lane, end| match lazy.as_mut() {
+                Some(kv) => ensure_with_eviction(kv, lane, end, &busy, &mut cache, &mut spare),
+                None => Ok(true),
+            };
+            if let Err(e) = s.step(g, ws, lanes, &mut act, &rows, v, &eos, &mut preflight) {
                 tp_fatal(g, &e);
                 let msg = format!("{e:#}");
                 for &i in &rows { if let Some(a) = act[i].take() { let _ = a.req.out.send(Ev::Done(Err(anyhow!("inkling2 speculative round: {msg}")))); } }
+                if lazy.is_some() { return Err(e); }
             }
             continue;
         }
@@ -391,6 +517,7 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
             tp_fatal(g, &e);
             let msg = format!("{e:#}");
             for &i in &rows { if let Some(a) = act[i].take() { let _ = a.req.out.send(Ev::Done(Err(anyhow!("inkling2 forward: {msg}")))); } }
+            if lazy.is_some() { return Err(e); }
             continue;
         }
         mt::inc(&mt::FWD_DECODE_STEPS);
@@ -410,6 +537,7 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
                 tp_fatal(g, &e);
                 let msg = format!("{e:#}");
                 for &i in &rows { if let Some(a) = act[i].take() { let _ = a.req.out.send(Ev::Done(Err(anyhow!("inkling2 sampler: {msg}")))); } }
+                if lazy.is_some() { return Err(e); }
             }
         }
     }

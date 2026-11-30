@@ -31,7 +31,7 @@ const LSE_G: usize = 128;
 const FOLD_G: usize = 384;
 const SMP_G: usize = 128;
 const SMAX: usize = 64;
-const LOCAL_CAP: usize = 2048;
+pub(in crate::inkling2) const LOCAL_CAP: usize = 2048;
 const INTER: usize = 9216;
 
 /// Store f32 rows `x` [m][d] as bf16 tap `slot` of `taps` [m][4][d].
@@ -92,6 +92,12 @@ pub struct MtpLane {
     vc: Vec<KvPlane>,
     cap: Vec<usize>,
     frnn: CudaSlice<u16>,
+}
+
+impl MtpLane {
+    pub(super) fn pooled_planes(&self) -> impl Iterator<Item = crate::inkling2::kv::PoolPlane> + '_ {
+        crate::inkling2::kv::pooled_planes(&self.kc, &self.vc, &self.cap)
+    }
 }
 
 /// Prefix-cache snapshot of one drafter lane at a prompt end: the local layers' rings (whole) and f_rnn. The full
