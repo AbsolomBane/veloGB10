@@ -553,8 +553,12 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
             }
             if !ok { continue; }
             let saved = match (hit, spill.as_mut(), lazy.as_ref()) {
-                (None, Some(spill), Some(kv)) => spill.load(&req.prompt, req.vision.as_deref(),
-                    kv.floor(), spare[li].is_none() && cache[li].is_none()),
+                (None, Some(spill), Some(kv)) => {
+                    let draft = cache[li].as_ref().map(|entry| &entry.mtp)
+                        .or_else(|| spare[li].as_ref().map(|(_, draft)| draft));
+                    let needs_snapshot = draft.is_none_or(|draft| spec.is_some() && draft.is_none());
+                    spill.load(&req.prompt, req.vision.as_deref(), kv.floor(), needs_snapshot)
+                }
                 _ => None,
             };
             // the images whose rows are still to prefill (towers run now, features copied to the lane)

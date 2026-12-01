@@ -47,11 +47,15 @@ impl Codec {
         Self { fingerprint, ctx, row_bytes, snapshot_bytes }
     }
 
+    fn snapshot_size(&self) -> usize {
+        self.snapshot_bytes.iter().sum()
+    }
+
     pub(super) fn file_size(&self, depth: usize, images: usize) -> Result<usize> {
         ensure!(depth > 0 && depth < self.ctx.saturating_sub(1), "Inkling spill prefix has no room for a strict extension");
         ensure!(images <= depth && u32::try_from(images).is_ok(), "Inkling spill image count is out of range");
         let bytes = (4 + self.row_bytes.iter().sum::<usize>()).checked_mul(depth)
-            .and_then(|n| n.checked_add(self.snapshot_bytes.iter().sum()))
+            .and_then(|n| n.checked_add(self.snapshot_size()))
             .and_then(|n| n.checked_add(MANIFEST_BYTES))
             .and_then(|n| images.checked_mul(IMAGE_BYTES).and_then(|i| n.checked_add(i)))
             .ok_or_else(|| anyhow::anyhow!("Inkling spill size overflow"))?;
@@ -363,7 +367,7 @@ impl SpillState {
             .map(|s| s.tokens as usize)
             .filter(|&n| n > floor_rows && n < prompt.len())
             .collect();
-        let allocation = if needs_snapshot { self.codec.snapshot_bytes.iter().sum::<usize>() as u64 } else { 0 };
+        let allocation = if needs_snapshot { self.codec.snapshot_size() as u64 } else { 0 };
         for depth in depths.into_iter().rev() {
             let images = super::serve::img_sig(vision, depth);
             let key = self.codec.key(&prompt[..depth], &images);
@@ -377,10 +381,9 @@ impl SpillState {
                 crate::metrics::kv_spill_durability_wait(started.elapsed().as_micros() as u64, joined);
                 if !joined { continue; }
             }
-            let available = crate::memwatch::mem_available_bytes().unwrap_or(0);
-            if bytes.saturating_add(allocation) > kv_spill::host_capture_budget(available, self.floor) {
-                continue;
-            }
+            // The writer wait may have changed unified-memory headroom. Sample immediately before
+            // allocating the read buffer, using the same floor as capture.
+            if bytes.saturating_add(allocation) > self.host_budget() { continue; }
             match self.store.get_expected(key, 0, bytes).map_err(anyhow::Error::from).and_then(|(outer, payload)| {
                 let got_depth = self.codec.check(&payload, outer, prompt, &images)?;
                 ensure!(got_depth == depth, "Inkling spill candidate changed depth");
@@ -400,7 +403,16 @@ impl SpillState {
     /// The caller has reserved the whole incoming prompt and retired any displaced RAM prefix.
     pub(super) fn restore(&mut self, g: &GpuModel, lane: &Lane,
                           spec: Option<&crate::inkling2::mtp::serve::SpecState>,
-                          spare: &mut Option<(Snap, Option<SpecSnap>)>, saved: Restore) -> Result<Option<usize>> {
+                          spare: &mut Option<Snapshot>, saved: Restore) -> Result<Option<usize>> {
+        // Image staging or take-over capture can consume headroom since the read. The payload is
+        // already resident, so charge only any still-missing snapshot allocation here.
+        let needs_snapshot = spare.as_ref().is_none_or(|(_, draft)| spec.is_some() && draft.is_none());
+        let allocation = if needs_snapshot { self.codec.snapshot_size() as u64 } else { 0 };
+        if allocation.max(1) > self.host_budget() {
+            crate::metrics::kv_spill_miss_recompute();
+            crate::drprintln!("Inkling KV spill: restore skipped before H2D due to host headroom");
+            return Ok(None);
+        }
         let plan = (|| -> Result<_> {
             if spare.is_none() { *spare = Some((g.new_snap(lane)?, None)); }
             let (target, draft) = spare.as_mut().unwrap();
@@ -435,6 +447,10 @@ impl SpillState {
             saved.key, lane.id, saved.depth, HEADER_LEN + saved.payload.len() as u64,
             saved.started.elapsed().as_secs_f64() * 1000.0);
         Ok(Some(saved.depth))
+    }
+
+    fn host_budget(&self) -> u64 {
+        kv_spill::host_capture_budget(crate::memwatch::mem_available_bytes().unwrap_or(0), self.floor)
     }
 
     fn remove(&mut self, key: u64) {
