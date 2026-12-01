@@ -38,6 +38,116 @@ Stock and lazy measure the same at every point (DWarp, 4 lanes: 120.3 vs 119.7 t
 4 code streams give no more aggregate than 2 (drafts per round fall from ~6.2 to ~3.8, acceptance from ~0.79 to
 ~0.55); this is independent of the pool.
 
+## KV spill
+
+Inkling-2-Mini can spill idle prompt-end prefixes to NVMe with TP1, FP16 KV, a Lazy pool and prefix caching.
+It supports plain decoding, bundled MTP and DWarp. Enabled spill rejects TP > 1, FP8 KV, non-Lazy KV, DFlash2
+and disabled prefix caching.
+
+`--kv-spill off` is the default. Use `--kv-spill /path/to/dir` for NVMe or `--kv-spill auto` for
+`/tmp/gb10_kv_spill`. Confirm that the chosen path is disk-backed before measuring. `--kv-spill-gb` sets
+the retention cap in GiB, defaults to 64 and disables spill at zero. Each Inkling server needs its own
+Inkling spill directory while running. EXL3 may share that directory because Inkling owns only
+`ink2conv<16hex>_rank0.ksp` and corresponding temporary names. Each family scans, adopts and sweeps only its own names.
+
+Capture is attempted before an idle prefix is retired under pool pressure or displaced by another request.
+The saved prefix must be deeper than the 4,096-row idle floor. The retention policy protects deeper entries
+from shallower ones. The cost gate compares serial read and upload against re-prefill at 1,865 tok/s.
+The worker fences the CUDA context and copies synchronously in chunks of at most 64 MiB. The existing background
+writer persists the resulting independent buffer with temp-file sync and rename. The queue allows
+max(cap/4, 10 GiB) pending bytes. Capture must also fit in Linux MemAvailable above the higher of the
+Lazy fit floor and the memory watchdog floor, after reserving a 512 MiB margin and 64 MiB of staging.
+If headroom drops during capture, the worker can abandon the copy before the next chunk.
+Future versions can overlap region transfer with serving after pinning the source against unmap.
+
+On an in-RAM miss, the worker can restore the deepest compatible saved strict prefix to any idle lane.
+Admission ensures the whole incoming prompt plus one row before upload. The record carries exact expanded token IDs
+and image span tuples `(start, count, content_hash)`. The manifest digest covers the installed model and drafter,
+ordered geometry, relevant compute flags and the engine build. Checksums, sizes and identity are checked before
+upload. Incompatible, missing or corrupt records fall back to prefill. A matching image must occupy the same span
+and have the same content hash. Features for any new images in the suffix are generated normally.
+Successful restore consumes the file. Exact-prompt and truncated-prefix restores are outside this version.
+
+A file is 92 B of headers, 32,772 B per cached token, 24 B per image and the fixed snapshot shown below.
+The variable part is 16 target full-attention planes at 2,048 B per row plus one u32 ID. The fixed part
+includes the target sliding and convolution snapshots and, when enabled, all drafter rings and conditioning
+rows. Unused rows of partially filled drafter rings are zeroed in the record. The spill directory contains
+prompt tokens and raw model state, so use a directory with appropriate local access controls.
+
+| Fixed snapshot at context ≥ 32,768 | Bytes | Maximum text depth permitted by the file reader |
+|---|---:|---:|
+| Target only | 208,666,624 | 517,856 |
+| Target + bundled MTP | 359,666,176 | 513,249 |
+| Target + DWarp | 368,059,392 | 512,993 |
+
+The 16 GiB payload limit applies at capture, boot adoption and restore. The context bound, images, writer
+budget, disk cap and live MemAvailable can reduce the effective depth further. At 262,144 tokens one text file
+is about 8.95 GB with MTP or 8.96 GB with DWarp.
+
+### GPU acceptance plan
+
+Use a fresh approved GPU window. Check that `:18301` and `:18391` have no listeners. Keep all test
+spill directories and logs under this worktree and serve on `127.0.0.1:18391`. The two options for this
+profile are bundled MTP or `--spec-source dwarp --draft-dir ~/models/inkling-2-mini-dotH-dwarp-v1`
+in addition to the flags below.
+
+```sh
+cargo +1.98.0 build --release -j 4
+cargo +1.98.0 test -j 8 --lib
+target/release/gb10_inference --server --host 127.0.0.1 --port 18391 \
+  --model-dir ~/models/inkling-2-mini --model-name inkling-spill-test \
+  --max-batch 4 --max-seq-len 1048576 --mtp on --inkling2-expert-act native \
+  --prefix-cache on --kv-pool lazy --kv-pool-gb 1 \
+  --kv-spill "$PWD/target/spill-acceptance" --kv-spill-gb 64
+```
+
+1. **Pressure, parity and lane placement.** Use `/v1/tokenize` to fit the expanded prompt lengths below
+   and to verify that an appended chat turn is a strict extension. On the same binary and drafter settings,
+   collect each continuation from a cold `--kv-spill off` run. Fix the seed, use temperature 0 and keep the
+   decode budget constant. Compare the complete response message, finish reason and aggregate token counts
+   byte for byte. Check cache usage separately.
+
+   Start each case with clean lane caches and a private empty test directory. Prime all four lanes with
+   unrelated short prompts. Seed the prefix `p` on the least recently used lane
+   with a one-token decode. Then submit an unrelated pressure prompt with a one-token decode. It chooses the
+   next-oldest lane and needs all pool grid units beyond the other three floors. The seed must be evicted
+   with a capture log showing `reason=eviction`. Confirm the file is durable before returning. For same-lane
+   restore, submit the continuation to the newly empty lane. For cross-lane restore, repeat with fresh token
+   identities and put a short unrelated prompt in the newly emptied lane before the continuation. Match
+   capture and restore keys in the logs and check that the destination lane ID differs in the cross-lane case.
+   Require a spill hit and `p` additional saved tokens in both cases for both drafters.
+
+   | Seed depth | Pool (decimal GB) | Pressure prompt tokens | MTP file bytes | DWarp file bytes |
+   |---:|---:|---:|---:|---:|
+   | 4,097 | 1 | 16,383 | 493,933,152 | 502,326,368 |
+   | 8,192 | 1 | 16,383 | 628,134,492 | 636,527,708 |
+   | 32,768 | 2 | 45,055 | 1,433,539,164 | 1,441,932,380 |
+   | 100,000 | 4 | 106,495 | 3,636,866,268 | 3,645,259,484 |
+   | 260,000 | 10 | 290,815 | 8,880,386,268 | 8,888,779,484 |
+
+2. **Four returning conversations.** Use a 16 GB pool. Seed unrelated 30,000, 65,000, 115,000 and
+   250,000-token prefixes on separate lanes. Admit an unrelated 475,135-token pressure prompt, then wait
+   for all four files to become durable. Return all four conversations simultaneously with short suffixes.
+   Expect at least three pool evictions and four restored prefixes totaling 460,000 saved tokens. The first
+   seed can be captured by take-over. Compare receipts and wall time to a spill-off cold run. Sample
+   MemAvailable from launch through completion and require it to stay above the configured floor.
+3. **Restart and foreign records.** Seed a durable record and add a sentinel named
+   `conv0000000000000001_rank0.ksp` to the test directory. Restart the same binary and options on the same
+   directory. Require the boot log to adopt the Inkling file, the sentinel's bytes to stay unchanged, and
+   the continuation to restore. Repeat with a fresh seed and restart with `--inkling2-attn-single-pass`
+   toggled. Require a spill miss and compare the result with a cold run under those changed flags.
+   Test a truncated or checksum-corrupt Inkling file with the same fallback expectation.
+4. **Images.** Include a small image before the seed's boundary and use `/v1/tokenize` to size the expanded
+   prompt above the floor. Restore the continuation with the same image and compare it with a cold run.
+   Repeat with a different image of the same dimensions while retaining the text and positions. The changed
+   image must miss even when the expanded token IDs match. Also verify that an image newly added in the suffix
+   is processed normally on a hit.
+5. **Timing and disposition.** Per depth and drafter, report capture and restore `stall_ms`, cold re-prefill
+   time to first token, and restore time to first token. Capture stall includes the fence, device readback and
+   checksum. Restore stall includes the optional writer join, read, checksum, upload and snapshot restore.
+   Check the eviction, spill writes, hits, misses and saved-token counters and inspect the server log for CUDA
+   faults. Stop only the test process and leave `:18301` free.
+
 ## On v0.8.1 (first version)
 
 ### Profile tested
