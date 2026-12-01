@@ -41,14 +41,16 @@ Stock and lazy measure the same at every point (DWarp, 4 lanes: 120.3 vs 119.7 t
 ## KV spill
 
 Inkling-2-Mini can spill idle prompt-end prefixes to NVMe with TP1, FP16 KV, a Lazy pool and prefix caching.
-It supports plain decoding, bundled MTP and DWarp. Enabled spill rejects TP > 1, FP8 KV, non-Lazy KV, DFlash2
-and disabled prefix caching.
+It supports plain decoding, bundled MTP and DWarp. An explicit spill directory is rejected at boot with TP > 1,
+FP8 KV, non-Lazy KV, DFlash2 or disabled prefix caching. In those combinations, `--kv-spill auto` disables the
+tier and emits one boot notice.
 
 `--kv-spill off` is the default. Use `--kv-spill /path/to/dir` for NVMe or `--kv-spill auto` for
 `/tmp/gb10_kv_spill`. Confirm that the chosen path is disk-backed before measuring. `--kv-spill-gb` sets
 the retention cap in GiB, defaults to 64 and disables spill at zero. Each Inkling server needs its own
 Inkling spill directory while running. EXL3 may share that directory because Inkling owns only
-`ink2conv<16hex>_rank0.ksp` and corresponding temporary names. Each family scans, adopts and sweeps only its own names.
+`conv<16hex>_rank0.iksp` and `.iksp.part` temporaries. Each family scans, adopts and sweeps its own extension.
+Pre-merge experimental Inkling names stay outside the index.
 
 Capture is attempted before an idle prefix is retired under pool pressure or displaced by another request.
 The saved prefix must be deeper than the 4,096-row idle floor. The retention policy protects deeper entries
@@ -58,15 +60,19 @@ writer persists the resulting independent buffer with temp-file sync and rename.
 max(cap/4, 10 GiB) pending bytes. Capture must also fit in Linux MemAvailable above the higher of the
 Lazy fit floor and the memory watchdog floor, after reserving a 512 MiB margin and 64 MiB of staging.
 If headroom drops during capture, the worker can abandon the copy before the next chunk.
-Future versions can overlap region transfer with serving after pinning the source against unmap.
+The size is derived from the actual snapshot buffers. At boot the worker keeps that snapshot as the first lane's
+spare, within the Lazy fit estimate.
 
 On an in-RAM miss, the worker can restore the deepest compatible saved strict prefix to any idle lane.
 Admission ensures the whole incoming prompt plus one row before upload. The record carries exact expanded token IDs
 and image span tuples `(start, count, content_hash)`. The manifest digest covers the installed model and drafter,
-ordered geometry, relevant compute flags and the engine build. Checksums, sizes and identity are checked before
-upload. Incompatible, missing or corrupt records fall back to prefill. A matching image must occupy the same span
-and have the same content hash. Features for any new images in the suffix are generated normally.
-Successful restore consumes the file. Exact-prompt and truncated-prefix restores are outside this version.
+ordered geometry, effective compute options and the kernel build ID. Host format changes use the payload version.
+Checksums, sizes and identity are checked before upload. Restore budgets the read buffer and any missing snapshots
+against the higher headroom floor. It samples headroom after a writer wait and again before upload.
+Incompatible, missing or corrupt records and pre-copy refusals fall back to prefill. A CUDA copy error stops the
+worker. A matching image must occupy the same span and have the same content hash. Features for any new images in
+the suffix are generated normally. The disk policy retains a validated file after restore and skips capture when
+the same key already has a durable file. Exact-prompt and truncated-prefix restores are outside this version.
 
 A file is 92 B of headers, 32,772 B per cached token, 24 B per image and the fixed snapshot shown below.
 The variable part is 16 target full-attention planes at 2,048 B per row plus one u32 ID. The fixed part
@@ -134,8 +140,9 @@ target/release/gb10_inference --server --host 127.0.0.1 --port 18391 \
 3. **Restart and foreign records.** Seed a durable record and add a sentinel named
    `conv0000000000000001_rank0.ksp` to the test directory. Restart the same binary and options on the same
    directory. Require the boot log to adopt the Inkling file, the sentinel's bytes to stay unchanged, and
-   the continuation to restore. Repeat with a fresh seed and restart with `--inkling2-attn-single-pass`
-   toggled. Require a spill miss and compare the result with a cold run under those changed flags.
+   the continuation to restore. Confirm the Inkling file remains after the hit. Re-seed the same exact prompt
+   and force another eviction. Confirm that the retained key has no new capture and its file remains unchanged.
+   Repeat with a fresh seed and restart with `--inkling2-attn-single-pass` toggled. Require a spill miss and compare the result with a cold run under those changed flags.
    Test a truncated or checksum-corrupt Inkling file with the same fallback expectation.
 4. **Images.** Include a small image before the seed's boundary and use `/v1/tokenize` to size the expanded
    prompt above the floor. Restore the continuation with the same image and compare it with a cold run.
