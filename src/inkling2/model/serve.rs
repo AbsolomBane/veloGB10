@@ -376,11 +376,29 @@ fn retire_prefix(entry: &mut Option<Entry>, spare: &mut Option<(Snap, Option<Spe
     if let Some(e) = entry.take() { *spare = Some((e.snap, e.mtp)); }
 }
 
+struct SpillSources<'a> {
+    state: &'a mut SpillState,
+    model: &'a GpuModel,
+    lanes: &'a [Lane],
+}
+
+fn capture_if_mapped(spill: &mut SpillState, g: &GpuModel, lane: &Lane, kv: &LazyKv<'_>,
+                     entry: &Entry, reason: &str) -> Result<()> {
+    let depth = entry.toks.len();
+    if depth > kv.floor() && kv.covers(lane.id, depth) {
+        spill.capture(g, lane, entry, reason)?;
+    }
+    Ok(())
+}
+
 fn ensure_with_eviction(kv: &mut LazyKv<'_>, lane: usize, end: usize, busy: &[bool], cache: &mut [Option<Entry>],
-                        spare: &mut [Option<(Snap, Option<SpecSnap>)>]) -> Result<bool> {
+                        spare: &mut [Option<(Snap, Option<SpecSnap>)>], mut spill: Option<SpillSources<'_>>) -> Result<bool> {
     if kv.ensure(lane, end)? { return Ok(true); }
     for i in kv.victims(busy, lane) {
-        if cache[i].as_ref().is_some_and(|e| e.toks.len() > kv.floor()) {
+        if let Some(entry) = cache[i].as_ref().filter(|e| e.toks.len() > kv.floor()) {
+            if let Some(src) = spill.as_mut() {
+                capture_if_mapped(src.state, src.model, &src.lanes[i], kv, entry, "eviction")?;
+            }
             retire_prefix(&mut cache[i], &mut spare[i]);
         }
         if kv.trim(i, 0)? { kv_vmm::EVICTIONS.fetch_add(1, Ordering::Relaxed); }
@@ -401,7 +419,7 @@ macro_rules! pool_try {
 
 fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: bool, copy_span_on: bool,
           mut copy_rec: Option<crate::copy_record::CopyRecord>, layout: Option<Layout>) {
-    let WorkerState { g, ws, lanes, spec, vis, pool, spill: _ } = &mut state;
+    let WorkerState { g, ws, lanes, spec, vis, pool, spill } = &mut state;
     // the loop below is v0.8.2's, written against owned locals: rebind the borrows mutably
     let (mut ws, mut lanes, mut spec, mut vis) = (ws, lanes, spec, vis);
     let mut lazy = layout.map(|layout| LazyKv::new(layout, pool.as_mut().unwrap(), &g.dev));
@@ -498,7 +516,8 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
                     continue;
                 }
                 let busy: Vec<_> = act.iter().map(Option::is_some).collect();
-                if !pool_try!(ensure_with_eviction(kv, li, end, &busy, &mut cache, &mut spare)) {
+                if !pool_try!(ensure_with_eviction(kv, li, end, &busy, &mut cache, &mut spare,
+                        spill.as_mut().map(|state| SpillSources { state, model: g, lanes: &lanes }))) {
                     if !busy.iter().any(|&b| b) {
                         crate::reprintln!("inkling2 KV pool worker stopped: could not reclaim room with every lane idle");
                         return;
@@ -530,16 +549,32 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
                 }
             }
             if !ok { continue; }
+            let saved = match (hit, spill.as_mut(), lazy.as_ref()) {
+                (None, Some(spill), Some(kv)) => spill.load(&req.prompt, req.vision.as_deref(),
+                    kv.floor(), spare[li].is_none() && cache[li].is_none()),
+                _ => None,
+            };
             // the images whose rows are still to prefill (towers run now, features copied to the lane)
             limg[li].clear();
             if let Some(vr) = req.vision.as_ref() {
-                if let Err(e) = splice_images(&g, &mut vis, &mut tcache, vr, pf, &mut limg[li]) {
+                let from = saved.as_ref().map_or(pf, |s| s.depth);
+                if let Err(e) = splice_images(&g, &mut vis, &mut tcache, vr, from, &mut limg[li]) {
                     let _ = req.out.send(Ev::Done(Err(e)));
                     continue;
                 }
             }
-            // the lane now runs another prompt: its saved entry (if any) is no longer backed by its full-attention cache
+            // Preserve a displaced prefix before retiring it or touching its rows.
+            if let (None, Some(spill), Some(kv), Some(entry)) = (hit, spill.as_mut(), lazy.as_ref(), cache[li].as_ref()) {
+                pool_try!(capture_if_mapped(spill, g, &lanes[li], kv, entry, "takeover"));
+            }
             retire_prefix(&mut cache[li], &mut spare[li]);
+            if let (Some(spill), Some(saved)) = (spill.as_mut(), saved) {
+                // All prompt rows and the first decode row were ensured above.
+                pf = pool_try!(spill.restore(g, &lanes[li], spec.as_ref(), &mut spare[li], saved));
+                if let Some(ct) = req.cached_tokens.as_ref() { ct.store(pf, Ordering::Relaxed); }
+                mt::add(&mt::PREFIX_HIT_TOKENS, pf as u64);
+                mt::inc(&mt::PREFIX_HITS);
+            }
             if let Some(kv) = lazy.as_mut() {
                 // A shorter miss can reuse these VAs without keeping the retired prompt's suffix.
                 pool_try!(kv.trim(li, end));
@@ -561,7 +596,8 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
             for i in 0..n {
                 if !act[i].as_ref().is_some_and(|a| a.pf == a.req.prompt.len()) { continue; }
                 let next = lanes[i].pos + 1;
-                if !pool_try!(ensure_with_eviction(kv, i, next, &busy, &mut cache, &mut spare)) {
+                if !pool_try!(ensure_with_eviction(kv, i, next, &busy, &mut cache, &mut spare,
+                        spill.as_mut().map(|state| SpillSources { state, model: g, lanes: &lanes }))) {
                     busy[i] = false;
                     kv_vmm::LENGTH_ENDS.fetch_add(1, Ordering::Relaxed);
                     let a = act[i].take().unwrap();
@@ -783,7 +819,8 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
                 let busy: Vec<bool> = act.iter().map(Option::is_some).collect();
                 for &i in &rows {
                     let ahead = (lanes[i].pos + crate::inkling2::mtp::serve::LANE_ROWS).min(lanes[i].max_ctx);
-                    if !pool_try!(ensure_with_eviction(kv, i, ahead, &busy, &mut cache, &mut spare)) { allow_spec = false; }
+                    if !pool_try!(ensure_with_eviction(kv, i, ahead, &busy, &mut cache, &mut spare,
+                        spill.as_mut().map(|state| SpillSources { state, model: g, lanes: &lanes }))) { allow_spec = false; }
                 }
             }
             if let Err(e) = s.step(&g, &mut ws, &mut lanes, &mut act, &rows, v, &eos, copy_rec.as_mut(), allow_spec) {

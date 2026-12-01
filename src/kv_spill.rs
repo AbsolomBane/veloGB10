@@ -340,6 +340,10 @@ impl Policy {
 
     /// SPILLDUR: the bytes the store recorded for `conv` (None when absent) — the restore-side durability wait
     /// prices the queue behind it with the same numbers `restore_wins` uses.
+    pub(crate) fn snapshots(&self) -> impl Iterator<Item = &Snap> {
+        self.lru.iter()
+    }
+
     pub fn snapshot_bytes(&self, conv: u64) -> Option<u64> {
         self.lru.iter().find(|s| s.conv == conv).map(|s| s.bytes)
     }

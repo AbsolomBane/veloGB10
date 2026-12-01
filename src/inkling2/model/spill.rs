@@ -79,6 +79,20 @@ impl Codec {
         Some(kv_spill::Snap { tokens: outer.tokens, bytes: len, ..Default::default() })
     }
 
+    fn key(&self, tokens: &[u32], images: &[Image]) -> u64 {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        digest.update(self.fingerprint);
+        digest.update((tokens.len() as u64).to_le_bytes());
+        digest.update(kv_spill::conv_key(tokens).to_le_bytes());
+        for &(start, rows, hash) in images {
+            digest.update((start as u64).to_le_bytes());
+            digest.update((rows as u64).to_le_bytes());
+            digest.update(hash.to_le_bytes());
+        }
+        word(&digest.finalize()[..8])
+    }
+
     fn start_file(&self, tokens: &[u32], images: &[Image]) -> Result<Vec<u8>> {
         let bytes = self.file_size(tokens.len(), images.len())?;
         let mut data = Vec::new();
@@ -131,24 +145,35 @@ impl Codec {
     }
 
     /// The caller owns an idle lane and has checked that its prefix rows are still mapped.
-    pub(super) fn capture(&self, g: &GpuModel, lane: &Lane, snap: &Snap, spec: Option<&SpecSnap>,
-                          tokens: &[u32], images: &[Image]) -> Result<Vec<u8>> {
-        let mut out = self.start_file(tokens, images)?;
-        let regions = self.regions(lane, snap, spec, tokens.len())?;
+    fn capture(&self, g: &GpuModel, lane: &Lane, entry: &super::prefix::Entry, floor: u64)
+                -> Result<Option<Vec<u8>>> {
+        let mut out = match self.start_file(&entry.toks, &entry.img) {
+            Ok(data) => data,
+            Err(e) => {
+                crate::rprintln!("Inkling KV spill: capture buffer unavailable: {e:#}");
+                return Ok(None);
+            }
+        };
+        let regions = self.regions(lane, &entry.snap, entry.mtp.as_ref(), entry.toks.len())?;
         synchronize(g)?;
         for region in regions {
             let start = out.len();
-            for off in (0..region.initialized).step_by(CAPTURE_CHUNK_BYTES) {
-                let take = (region.initialized - off).min(CAPTURE_CHUNK_BYTES);
+            for off in (0..region.bytes).step_by(CAPTURE_CHUNK_BYTES) {
+                let take = (region.bytes - off).min(CAPTURE_CHUNK_BYTES);
+                let available = crate::memwatch::mem_available_bytes().unwrap_or(0);
+                if (take as u64) > kv_spill::host_capture_budget(available, floor) {
+                    return Ok(None);
+                }
                 out.resize(start + off + take, 0);
+                let initialized = region.initialized.saturating_sub(off).min(take);
+                if initialized == 0 { continue; }
                 let dst = out[start + off..].as_mut_ptr().cast();
-                let status = unsafe { sys::cuMemcpyDtoH_v2(dst, region.addr + off as u64, take) };
+                let status = unsafe { sys::cuMemcpyDtoH_v2(dst, region.addr + off as u64, initialized) };
                 ensure!(status == sys::CUresult::CUDA_SUCCESS, "Inkling spill D2H: {status:?}");
             }
-            out.resize(start + region.bytes, 0);
         }
-        kv_spill::finalize_header(&mut out, tokens.len() as u64);
-        Ok(out)
+        kv_spill::finalize_header(&mut out, entry.toks.len() as u64);
+        Ok(Some(out))
     }
 
     /// Call only after identity validation and a successful ensure of the destination extent.
@@ -247,6 +272,133 @@ impl SpillState {
             cfg.dir.display(), cfg.cap >> 30, max_pending >> 30, report.adopted,
             report.adopted_bytes, report.swept, report.evicted));
         Ok(Self { store, policy, codec, floor })
+    }
+}
+
+const PREFILL_TPS: f64 = 1865.0;
+// Price a disk read and the H2D transfer serially at the reference bandwidth.
+const RESTORE_BPS: u64 = kv_spill::NVME_READ_BPS / 2;
+
+pub(super) struct Restore {
+    key: u64,
+    pub(super) depth: usize,
+    payload: Vec<u8>,
+    started: std::time::Instant,
+}
+
+impl SpillState {
+    pub(super) fn capture(&mut self, g: &GpuModel, lane: &Lane, entry: &super::prefix::Entry,
+                          reason: &str) -> Result<()> {
+        let depth = entry.toks.len();
+        let key = self.codec.key(&entry.toks, &entry.img);
+        let Ok(total) = self.codec.file_size(depth, entry.img.len()) else { return Ok(()); };
+        let bytes = total as u64;
+        if self.store.is_pending(key)
+            || !self.policy.restore_wins(bytes, depth as u64, RESTORE_BPS, PREFILL_TPS)
+            || !self.policy.would_admit(key, bytes, depth as u64)
+        {
+            return Ok(());
+        }
+        let available = crate::memwatch::mem_available_bytes().unwrap_or(0);
+        let room = kv_spill::capture_byte_budget(
+            self.store.pending.load(std::sync::atomic::Ordering::Relaxed), self.store.max_pending,
+            available, self.floor,
+        );
+        if bytes > room {
+            crate::drprintln!("Inkling KV spill: capture skipped depth={depth} bytes={bytes} budget={room}");
+            return Ok(());
+        }
+        let started = std::time::Instant::now();
+        let file = self.codec.capture(g, lane, entry, self.floor)?;
+        let stall_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let Some(file) = file else {
+            crate::rprintln!("Inkling KV spill: capture abandoned key={key:016x} lane={} depth={depth} stall_ms={stall_ms:.1}",
+                lane.id);
+            return Ok(());
+        };
+        match self.store.put_prebuilt(key, 0, file) {
+            Ok(bytes) => {
+                for victim in self.policy.put(key, bytes, depth as u64) {
+                    self.store.remove(victim, 0);
+                }
+                crate::metrics::kv_spill_write(bytes, depth as u64);
+                crate::rprintln!("Inkling KV spill: capture key={key:016x} lane={} depth={depth} bytes={bytes} reason={reason} stall_ms={stall_ms:.1}",
+                    lane.id);
+            }
+            Err(e) => crate::rprintln!("Inkling KV spill: capture queue failed key={key:016x} depth={depth} stall_ms={stall_ms:.1}: {e}"),
+        }
+        Ok(())
+    }
+
+    pub(super) fn load(&mut self, prompt: &[u32], vision: Option<&crate::inkling2::vision::serve::VisionReq>,
+                       floor_rows: usize, needs_snapshot: bool) -> Option<Restore> {
+        let depths: std::collections::BTreeSet<usize> = self.policy.snapshots()
+            .map(|s| s.tokens as usize)
+            .filter(|&n| n > floor_rows && n < prompt.len())
+            .collect();
+        let allocation = if needs_snapshot { self.codec.snapshot_bytes.iter().sum::<usize>() as u64 } else { 0 };
+        for depth in depths.into_iter().rev() {
+            let images = super::serve::img_sig(vision, depth);
+            let key = self.codec.key(&prompt[..depth], &images);
+            let Some(bytes) = self.policy.snapshot_bytes(key) else { continue; };
+            if !self.policy.restore_wins(bytes, depth as u64, RESTORE_BPS, PREFILL_TPS) { continue; }
+
+            let started = std::time::Instant::now();
+            if self.store.is_pending(key) {
+                let budget = self.policy.wait_budget_secs(bytes, depth as u64, RESTORE_BPS, PREFILL_TPS);
+                let joined = self.store.await_durable(key, budget);
+                crate::metrics::kv_spill_durability_wait(started.elapsed().as_micros() as u64, joined);
+                if !joined { continue; }
+            }
+            let available = crate::memwatch::mem_available_bytes().unwrap_or(0);
+            if bytes.saturating_add(allocation) > kv_spill::host_capture_budget(available, self.floor) {
+                continue;
+            }
+            match self.store.get_expected(key, 0, bytes).map_err(anyhow::Error::from).and_then(|(outer, payload)| {
+                let got_depth = self.codec.check(&payload, outer, prompt, &images)?;
+                ensure!(got_depth == depth, "Inkling spill candidate changed depth");
+                Ok(payload)
+            }) {
+                Ok(payload) => return Some(Restore { key, depth, payload, started }),
+                Err(e) => {
+                    self.remove(key);
+                    crate::rprintln!("Inkling KV spill: restore miss key={key:016x} depth={depth}: {e:#}");
+                }
+            }
+        }
+        crate::metrics::kv_spill_miss_recompute();
+        None
+    }
+
+    /// The caller has reserved the whole incoming prompt and retired any displaced RAM prefix.
+    pub(super) fn restore(&mut self, g: &GpuModel, lane: &Lane,
+                          spec: Option<&crate::inkling2::mtp::serve::SpecState>,
+                          spare: &mut Option<(Snap, Option<SpecSnap>)>, saved: Restore) -> Result<usize> {
+        let (target, mut draft) = match spare.take() {
+            Some(buffers) => buffers,
+            None => (g.new_snap(lane)?, None),
+        };
+        if let Some(spec) = spec {
+            if draft.is_none() { draft = Some(spec.new_snap(g, lane.id)?); }
+        }
+        self.codec.upload(g, lane, &target, draft.as_ref(), &saved.payload, saved.depth)?;
+        g.snap_restore(lane, &target, saved.depth)?;
+        if let (Some(spec), Some(draft)) = (spec, draft.as_ref()) {
+            spec.snap_restore(g, lane.id, draft)?;
+        }
+        synchronize(g)?;
+        *spare = Some((target, draft));
+        self.remove(saved.key);
+        crate::metrics::kv_spill_hit(saved.depth as u64);
+        crate::rprintln!("Inkling KV spill: restore key={:016x} lane={} depth={} bytes={} stall_ms={:.1}",
+            saved.key, lane.id, saved.depth, HEADER_LEN + saved.payload.len() as u64,
+            saved.started.elapsed().as_secs_f64() * 1000.0);
+        Ok(saved.depth)
+    }
+
+    fn remove(&mut self, key: u64) {
+        self.policy.remove(key);
+        self.store.remove(key, 0);
     }
 }
 
