@@ -71,6 +71,16 @@ pub enum SpecSnap {
     Dwarp(super::dwarp::DwarpSnap),
 }
 
+impl SpecSnap {
+    pub(in crate::inkling2) fn spill_regions(&self, depth: usize, out: &mut Vec<crate::inkling2::model::spill::Region>) -> anyhow::Result<()> {
+        match self {
+            Self::Bundled(snap) => snap.spill_regions(depth, out),
+            Self::Dwarp(snap) => snap.spill_regions(depth, out),
+            Self::DFlash2(_) => anyhow::bail!("Inkling spill does not support DFlash2"),
+        }
+    }
+}
+
 enum SpecBackend {
     Bundled(Spec),
     DFlash2 {

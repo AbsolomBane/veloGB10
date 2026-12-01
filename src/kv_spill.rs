@@ -92,7 +92,8 @@ pub const SPILL_WAIT_MAX_SECS: f64 = 5.0;
 /// File magic: "GB10KSP1" (GB10 KV-spill, format 1).
 const MAGIC: &[u8; 8] = b"GB10KSP1";
 /// Header: magic(8) + version u32 + tokens u64 + payload_len u64 + crc u64 = 36 bytes.
-const HEADER_LEN: u64 = 8 + 4 + 8 + 8 + 8;
+pub(crate) const HEADER_LEN: u64 = 8 + 4 + 8 + 8 + 8;
+pub(crate) const MAX_PAYLOAD_BYTES: u64 = 1 << 34;
 
 /// SPILLTRUNC: the engine payload format the tiers speak — lives HERE (not only in the engine) so the boot
 /// scanner validates exactly what the restore accepts; `exl3_forward::tensors` re-exports it. Version 6 appended
@@ -621,7 +622,7 @@ fn boot_validate(path: &Path, len: u64, max_tokens: u64, ck_bytes: u64) -> Optio
     }
     let tokens = u64::from_le_bytes(hdr[12..20].try_into().ok()?);
     let plen = u64::from_le_bytes(hdr[20..28].try_into().ok()?);
-    if plen > (1 << 34) || len != HEADER_LEN + plen {
+    if plen > MAX_PAYLOAD_BYTES || len != HEADER_LEN + plen {
         return None;
     }
     if tokens == 0 || (max_tokens > 0 && tokens > max_tokens) {
@@ -952,7 +953,7 @@ impl Store {
         let tokens = u64::from_le_bytes(hdr[12..20].try_into().unwrap());
         let plen = u64::from_le_bytes(hdr[20..28].try_into().unwrap()) as usize;
         let crc = u64::from_le_bytes(hdr[28..36].try_into().unwrap());
-        if plen > (1 << 34) {
+        if plen as u64 > MAX_PAYLOAD_BYTES {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "len absurd"));
         }
         let mut payload = vec![0u8; plen];

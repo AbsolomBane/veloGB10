@@ -139,9 +139,23 @@ impl MtpLane {
 
 /// Prefix-cache snapshot of one drafter lane at a prompt end: the local layers' rings (whole) and f_rnn.
 pub struct MtpSnap {
+    kv_row_bytes: usize,
     kv: Vec<Option<(CudaSlice<u16>, CudaSlice<u16>)>>,
     ks_vs: Vec<Option<(CudaSlice<f32>, CudaSlice<f32>)>>,
     frnn: CudaSlice<u16>,
+}
+
+impl MtpSnap {
+    pub(super) fn spill_regions(&self, depth: usize, out: &mut Vec<crate::inkling2::model::spill::Region>) -> Result<()> {
+        use crate::inkling2::model::spill::Region;
+        ensure!(self.ks_vs.iter().all(Option::is_none), "Inkling spill needs non-FP8 drafter KV");
+        for (k, v) in self.kv.iter().flatten() {
+            out.push(Region::ring(dp(k), k.len() * 2, depth, self.kv_row_bytes));
+            out.push(Region::ring(dp(v), v.len() * 2, depth, self.kv_row_bytes));
+        }
+        out.push(Region::whole(dp(&self.frnn), self.frnn.len() * 2));
+        Ok(())
+    }
 }
 
 fn d2d(dst: u64, src: u64, bytes: usize) -> Result<()> {
@@ -432,7 +446,7 @@ impl MtpDev {
                 Some((dev.alloc_zeros::<f32>(n)?, dev.alloc_zeros::<f32>(n)?))
             } else { None });
         }
-        Ok(MtpSnap { kv, ks_vs, frnn: dev.alloc_zeros::<u16>(self.hidden)? })
+        Ok(MtpSnap { kv_row_bytes: self.nkv * 128 * 2, kv, ks_vs, frnn: dev.alloc_zeros::<u16>(self.hidden)? })
     }
     /// Copy the lane's prompt-end state into `s` (`to_snap`) or back (stream-ordered, NULL stream).
     pub fn snap_copy(&self, lane: &MtpLane, s: &MtpSnap, to_snap: bool) -> Result<()> {

@@ -484,10 +484,25 @@ impl DwarpLane {
 }
 
 pub struct DwarpSnap {
+    kv_row_bytes: usize,
     kv: Vec<Option<(CudaSlice<u16>, CudaSlice<u16>)>>,
     ks_vs: Vec<Option<(CudaSlice<f32>, CudaSlice<f32>)>>,
     frnn: CudaSlice<u16>,
     delta13b: CudaSlice<u16>,
+}
+
+impl DwarpSnap {
+    pub(super) fn spill_regions(&self, depth: usize, out: &mut Vec<crate::inkling2::model::spill::Region>) -> Result<()> {
+        use crate::inkling2::model::spill::Region;
+        ensure!(self.ks_vs.iter().all(Option::is_none), "Inkling spill needs non-FP8 drafter KV");
+        for (k, v) in self.kv.iter().flatten() {
+            out.push(Region::ring(dp(k), k.len() * 2, depth, self.kv_row_bytes));
+            out.push(Region::ring(dp(v), v.len() * 2, depth, self.kv_row_bytes));
+        }
+        out.push(Region::whole(dp(&self.frnn), self.frnn.len() * 2));
+        out.push(Region::whole(dp(&self.delta13b), self.delta13b.len() * 2));
+        Ok(())
+    }
 }
 
 struct DwarpBackboneGraphs {
@@ -1160,7 +1175,7 @@ impl DwarpDev {
             } else { None });
         }
         Ok(DwarpSnap {
-            kv, ks_vs,
+            kv_row_bytes: self.nkv * 128 * 2, kv, ks_vs,
             frnn: dev.alloc_zeros::<u16>(self.hidden)?,
             delta13b: dev.alloc_zeros::<u16>(self.hidden)?,
         })

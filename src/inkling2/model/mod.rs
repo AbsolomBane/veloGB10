@@ -27,6 +27,7 @@ pub mod probe;
 pub mod probe_s7;
 mod lazy;
 pub mod serve;
+pub(in crate::inkling2) mod spill;
 
 use super::config::Inkling2Config;
 use super::gpu::head::{self, HeadDev, HeadScratch};

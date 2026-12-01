@@ -30,6 +30,18 @@ pub struct Snap {
     rings: Vec<CudaSlice<f32>>,
 }
 
+impl Snap {
+    pub(super) fn spill_regions(&self, out: &mut Vec<super::spill::Region>) {
+        use super::spill::Region;
+        for kv in self.kv.iter().flatten() {
+            out.push(Region::whole(dp(kv), kv.len() * 2));
+        }
+        for ring in &self.rings {
+            out.push(Region::whole(dp(ring), ring.len() * 4));
+        }
+    }
+}
+
 /// A saved prompt end on one lane.
 /// `mtp`: the drafter's lane state at the same prompt end (speculation on), so a resumed prompt speculates too.
 /// `img`: (first row, rows, image hash) of the images inside `toks` (a hit needs the same images at the same rows).
