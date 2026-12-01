@@ -128,6 +128,9 @@ impl Codec {
 
     fn regions(&self, lane: &Lane, snap: &Snap, spec: Option<&SpecSnap>, depth: usize) -> Result<Vec<Region>> {
         ensure!(lane.max_ctx == self.ctx && !lane.kv_fp8, "Inkling spill lane geometry mismatch");
+        ensure!(lane.kc.iter().zip(&lane.cap).all(|(plane, cap)|
+            !matches!(plane, super::KvPlane::Device(_)) || (*cap >= super::prefix::WIN && cap.is_power_of_two())),
+            "Inkling spill has an incompatible sliding capacity");
         let mut regions = Vec::new();
         let mut planes = lane.pooled_planes();
         for &row in &self.row_bytes {
@@ -147,14 +150,15 @@ impl Codec {
     /// The caller owns an idle lane and has checked that its prefix rows are still mapped.
     fn capture(&self, g: &GpuModel, lane: &Lane, entry: &super::prefix::Entry, floor: u64)
                 -> Result<Option<Vec<u8>>> {
-        let mut out = match self.start_file(&entry.toks, &entry.img) {
-            Ok(data) => data,
+        let plan = self.regions(lane, &entry.snap, entry.mtp.as_ref(), entry.toks.len())
+            .and_then(|regions| Ok((self.start_file(&entry.toks, &entry.img)?, regions)));
+        let (mut out, regions) = match plan {
+            Ok(plan) => plan,
             Err(e) => {
-                crate::rprintln!("Inkling KV spill: capture buffer unavailable: {e:#}");
+                crate::rprintln!("Inkling KV spill: capture skipped before D2H: {e:#}");
                 return Ok(None);
             }
         };
-        let regions = self.regions(lane, &entry.snap, entry.mtp.as_ref(), entry.toks.len())?;
         synchronize(g)?;
         for region in regions {
             let start = out.len();
@@ -176,15 +180,17 @@ impl Codec {
         Ok(Some(out))
     }
 
-    /// Call only after identity validation and a successful ensure of the destination extent.
-    /// After an upload error the caller must discard the lane state and stop the worker.
-    pub(super) fn upload(&self, g: &GpuModel, lane: &Lane, snap: &Snap, spec: Option<&SpecSnap>,
-                         payload: &[u8], depth: usize) -> Result<()> {
+    fn upload_plan(&self, lane: &Lane, snap: &Snap, spec: Option<&SpecSnap>,
+                   payload: &[u8], depth: usize) -> Result<(Vec<Region>, usize)> {
         let m = self.manifest(payload, HEADER_LEN + payload.len() as u64)?;
         ensure!(depth == m.depth, "Inkling spill restore depth mismatch");
-        let regions = self.regions(lane, snap, spec, depth)?;
+        Ok((self.regions(lane, snap, spec, depth)?, m.data_start))
+    }
+
+    /// The plan has been validated and all destination rows are mapped. Any failure here is a CUDA
+    /// failure and the caller stops the worker.
+    fn upload(g: &GpuModel, regions: Vec<Region>, payload: &[u8], mut start: usize) -> Result<()> {
         synchronize(g)?;
-        let mut start = m.data_start;
         for region in regions {
             for (chunk, src) in payload[start..start + region.bytes].chunks(CAPTURE_CHUNK_BYTES).enumerate() {
                 let addr = region.addr + (chunk * CAPTURE_CHUNK_BYTES) as u64;
@@ -387,26 +393,41 @@ impl SpillState {
     /// The caller has reserved the whole incoming prompt and retired any displaced RAM prefix.
     pub(super) fn restore(&mut self, g: &GpuModel, lane: &Lane,
                           spec: Option<&crate::inkling2::mtp::serve::SpecState>,
-                          spare: &mut Option<(Snap, Option<SpecSnap>)>, saved: Restore) -> Result<usize> {
-        let (target, mut draft) = match spare.take() {
-            Some(buffers) => buffers,
-            None => (g.new_snap(lane)?, None),
+                          spare: &mut Option<(Snap, Option<SpecSnap>)>, saved: Restore) -> Result<Option<usize>> {
+        let plan = (|| -> Result<_> {
+            if spare.is_none() { *spare = Some((g.new_snap(lane)?, None)); }
+            let (target, draft) = spare.as_mut().unwrap();
+            if let Some(spec) = spec {
+                if draft.is_none() { *draft = Some(spec.new_snap(g, lane.id)?); }
+            }
+            ensure!(match (spec, draft.as_ref()) {
+                (Some(spec), Some(draft)) => spec.accepts_spill_snap(draft),
+                (None, None) => true,
+                _ => false,
+            }, "Inkling spill drafter snapshot backend mismatch");
+            self.codec.upload_plan(lane, target, draft.as_ref(), &saved.payload, saved.depth)
+        })();
+        let (regions, start) = match plan {
+            Ok(plan) => plan,
+            Err(e) => {
+                crate::metrics::kv_spill_miss_recompute();
+                crate::rprintln!("Inkling KV spill: restore skipped before H2D: {e:#}");
+                return Ok(None);
+            }
         };
-        if let Some(spec) = spec {
-            if draft.is_none() { draft = Some(spec.new_snap(g, lane.id)?); }
-        }
-        self.codec.upload(g, lane, &target, draft.as_ref(), &saved.payload, saved.depth)?;
-        g.snap_restore(lane, &target, saved.depth)?;
+
+        let (target, draft) = spare.as_ref().unwrap();
+        Codec::upload(g, regions, &saved.payload, start)?;
+        g.snap_restore(lane, target, saved.depth)?;
         if let (Some(spec), Some(draft)) = (spec, draft.as_ref()) {
             spec.snap_restore(g, lane.id, draft)?;
         }
         synchronize(g)?;
-        *spare = Some((target, draft));
         crate::metrics::kv_spill_hit(saved.depth as u64);
         crate::rprintln!("Inkling KV spill: restore key={:016x} lane={} depth={} bytes={} stall_ms={:.1}",
             saved.key, lane.id, saved.depth, HEADER_LEN + saved.payload.len() as u64,
             saved.started.elapsed().as_secs_f64() * 1000.0);
-        Ok(saved.depth)
+        Ok(Some(saved.depth))
     }
 
     fn remove(&mut self, key: u64) {

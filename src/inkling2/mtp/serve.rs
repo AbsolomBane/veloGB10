@@ -224,6 +224,12 @@ impl SpecState {
             _ => anyhow::bail!("spec snap backend mismatch"),
         }
     }
+    pub(in crate::inkling2) fn accepts_spill_snap(&self, snap: &SpecSnap) -> bool {
+        matches!((&self.be, snap),
+            (SpecBackend::Bundled(_), SpecSnap::Bundled(_))
+            | (SpecBackend::Dwarp { .. }, SpecSnap::Dwarp(_)))
+    }
+
     pub fn snap_restore(&self, _g: &GpuModel, li: usize, s: &SpecSnap) -> anyhow::Result<()> {
         match (&self.be, s) {
             (SpecBackend::Bundled(sp), SpecSnap::Bundled(ms)) => sp.dev.snap_copy(&sp.lanes[li], ms, false),

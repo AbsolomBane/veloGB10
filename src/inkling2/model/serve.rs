@@ -570,10 +570,19 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
             retire_prefix(&mut cache[li], &mut spare[li]);
             if let (Some(spill), Some(saved)) = (spill.as_mut(), saved) {
                 // All prompt rows and the first decode row were ensured above.
-                pf = pool_try!(spill.restore(g, &lanes[li], spec.as_ref(), &mut spare[li], saved));
-                if let Some(ct) = req.cached_tokens.as_ref() { ct.store(pf, Ordering::Relaxed); }
-                mt::add(&mt::PREFIX_HIT_TOKENS, pf as u64);
-                mt::inc(&mt::PREFIX_HITS);
+                if let Some(depth) = pool_try!(spill.restore(g, &lanes[li], spec.as_ref(), &mut spare[li], saved)) {
+                    pf = depth;
+                    if let Some(ct) = req.cached_tokens.as_ref() { ct.store(pf, Ordering::Relaxed); }
+                    mt::add(&mt::PREFIX_HIT_TOKENS, pf as u64);
+                    mt::inc(&mt::PREFIX_HITS);
+                } else if let Some(vr) = req.vision.as_ref() {
+                    // A soft miss needs features for the entire prompt, including the candidate prefix.
+                    limg[li].clear();
+                    if let Err(e) = splice_images(&g, &mut vis, &mut tcache, vr, 0, &mut limg[li]) {
+                        let _ = req.out.send(Ev::Done(Err(e)));
+                        continue;
+                    }
+                }
             }
             if let Some(kv) = lazy.as_mut() {
                 // A shorter miss can reuse these VAs without keeping the retired prompt's suffix.
