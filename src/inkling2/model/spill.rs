@@ -255,15 +255,14 @@ impl SpillState {
         let kind = if let Some(spec) = spec { spec.spill_snapshot_sizes(&mut snapshot_bytes)? } else { "plain" };
 
         let mut digest = Sha256::new();
-        // Ordered shapes, logical slot split and effective compute options. A new source or kernel build
-        // invalidates records conservatively, including changes to how saved state is interpreted.
+        // Bind the ordered geometry and effective compute options to the installed model and kernel build.
+        // Host-only format changes can bump VERSION independently.
         let runtime = format!("{:?}|{}|{}|{}|{kind}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{spec_opts:?}",
             g.cfg, lane.max_ctx, super::SWA_CAP, super::prefix::WIN, lane.cap, row_bytes, snapshot_bytes,
             g.expert_native, g.attn_single_pass, g.decode_tc,
             crate::inkling2::gpu::head::lm_head_bf12(), g.attn_dtype,
             crate::inkling2::tp::kern::mr_tc_mode(), crate::kelly_sched::chunked_prefill_mode());
         digest.update(runtime);
-        digest.update(env!("SOURCE_BUILD_ID").as_bytes());
         digest.update(env!("KERNEL_BUILD_ID").as_bytes());
         digest.update(crate::inkling2::gpu::moe::adamoe_mass().to_bits().to_le_bytes());
         digest.update(crate::inkling2::gpu::moe::tail_skip().to_bits().to_le_bytes());
@@ -420,16 +419,25 @@ impl SpillState {
 fn pack_identity(digest: &mut sha2::Sha256, dir: &std::path::Path) -> Result<()> {
     use sha2::Digest;
     use std::os::unix::fs::MetadataExt;
-    let mut paths = std::fs::read_dir(dir)?
-        .map(|entry| entry.map(|e| e.path()))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    paths.sort_unstable();
-    for path in paths {
-        if !matches!(path.extension().and_then(|e| e.to_str()), Some("safetensors" | "json" | "jinja")) {
-            continue;
+    let mut files = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir(dir)? {
+        let name = std::path::PathBuf::from(entry?.file_name());
+        if matches!(name.extension().and_then(|e| e.to_str()), Some("safetensors" | "json" | "jinja")) {
+            files.insert(name);
         }
-        let name = path.file_name().unwrap().as_encoded_bytes();
-        let m = path.metadata()?;
+    }
+    // A shard may live below the pack root. Include every file the safetensors index names.
+    let index = dir.join("model.safetensors.index.json");
+    if index.is_file() {
+        let index: serde_json::Value = serde_json::from_slice(&std::fs::read(index)?)?;
+        let weights = index["weight_map"].as_object()
+            .ok_or_else(|| anyhow::anyhow!("Inkling spill pack index has no weight_map"))?;
+        files.extend(weights.values().filter_map(|v| v.as_str().map(std::path::PathBuf::from)));
+    }
+    digest.update((files.len() as u64).to_le_bytes());
+    for name in files {
+        let m = dir.join(&name).metadata()?;
+        let name = name.as_os_str().as_encoded_bytes();
         digest.update((name.len() as u64).to_le_bytes());
         digest.update(name);
         for n in [m.dev(), m.ino(), m.len(), m.mtime() as u64, m.mtime_nsec() as u64,
