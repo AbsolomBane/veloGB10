@@ -527,6 +527,7 @@ impl Policy {
 #[derive(Clone)]
 pub struct Store {
     dir: PathBuf,
+    prefix: &'static str,
     tx: Option<Sender<Job>>,
     pub written: Arc<AtomicU64>,
     pub failed: Arc<AtomicU64>,
@@ -581,12 +582,12 @@ enum Owner {
 }
 
 /// Classify one directory name against the `conv<16hex>_rank<N>.ksp` (+ writer temp `.ksp.part`) scheme.
-fn owner_of(name: &str, rank: usize) -> Owner {
+fn owner_of(name: &str, prefix: &str, rank: usize) -> Owner {
     let (stem, is_part) = match name.strip_suffix(".ksp.part") {
         Some(s) => (s, true),
         None => match name.strip_suffix(".ksp") { Some(s) => (s, false), None => return Owner::Foreign },
     };
-    let core = match stem.strip_prefix("conv") { Some(c) => c, None => return Owner::Foreign };
+    let core = match stem.strip_prefix(prefix) { Some(c) => c, None => return Owner::Foreign };
     let (hex, rk) = match core.rsplit_once("_rank") { Some(x) => x, None => return Owner::Foreign };
     if rk != rank.to_string() {
         return Owner::Foreign; // another rank's (or an unparseable/padded rank): its owner sweeps it, not us
@@ -608,23 +609,36 @@ fn owner_of(name: &str, rank: usize) -> Owner {
 /// restart — pre-trunc-adoption boots could only ever full-restore). `max_tokens` bounds tokens by THIS model's
 /// context (the restore's `tokens <= max_pos` check); 0 = unbounded (tests). Returns the full policy record
 /// (conv filled by the caller — it comes from the file NAME).
+pub(crate) struct Envelope {
+    pub(crate) tokens: u64,
+    payload_bytes: usize,
+    checksum: u64,
+}
+
+pub(crate) fn read_envelope(file: &mut std::fs::File, file_bytes: u64) -> io::Result<Envelope> {
+    let mut hdr = [0u8; HEADER_LEN as usize];
+    file.read_exact(&mut hdr)?;
+    let tokens = u64::from_le_bytes(hdr[12..20].try_into().unwrap());
+    let payload = u64::from_le_bytes(hdr[20..28].try_into().unwrap());
+    if &hdr[..8] != MAGIC || hdr[8..12] != 1u32.to_le_bytes()
+        || payload > MAX_PAYLOAD_BYTES || file_bytes != HEADER_LEN + payload
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "spill envelope length, magic or version mismatch"));
+    }
+    let payload_bytes = usize::try_from(payload)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "spill payload does not fit memory address space"))?;
+    let checksum = u64::from_le_bytes(hdr[28..36].try_into().unwrap());
+    Ok(Envelope { tokens, payload_bytes, checksum })
+}
+
 fn boot_validate(path: &Path, len: u64, max_tokens: u64, ck_bytes: u64) -> Option<Snap> {
     if len < HEADER_LEN + 36 + 8 + CK_TRAILER_BYTES {
         return None;
     }
     let mut f = std::fs::File::open(path).ok()?;
-    let mut hdr = [0u8; 36];
-    if f.read_exact(&mut hdr).is_err() {
-        return None;
-    }
-    if &hdr[0..8] != MAGIC || u32::from_le_bytes(hdr[8..12].try_into().ok()?) != 1 {
-        return None;
-    }
-    let tokens = u64::from_le_bytes(hdr[12..20].try_into().ok()?);
-    let plen = u64::from_le_bytes(hdr[20..28].try_into().ok()?);
-    if plen > MAX_PAYLOAD_BYTES || len != HEADER_LEN + plen {
-        return None;
-    }
+    let envelope = read_envelope(&mut f, len).ok()?;
+    let tokens = envelope.tokens;
+    let plen = envelope.payload_bytes as u64;
     if tokens == 0 || (max_tokens > 0 && tokens > max_tokens) {
         return None;
     }
@@ -682,6 +696,7 @@ fn boot_validate(path: &Path, len: u64, max_tokens: u64, ck_bytes: u64) -> Optio
     Some(Snap { conv: 0, bytes: len, tokens, fixed, ck_c, ck: ck.into() })
 }
 
+#[cfg(test)]
 fn path_for(dir: &Path, conv: u64, rank: usize) -> PathBuf {
     dir.join(format!("conv{conv:016x}_rank{rank}.ksp"))
 }
@@ -696,6 +711,19 @@ impl Store {
     /// max(cap/4, 4 GiB), so a capture storm DROPS snapshots (counted on /metrics) instead of
     /// piling their GiB-scale payloads into host RAM behind the NVMe writer.
     pub fn spawn_with(dir: PathBuf, max_pending: u64) -> io::Result<Store> {
+        Self::spawn_with_prefix(dir, max_pending, "conv")
+    }
+
+    /// Enforce disjoint ownership in the same directory, including writer temporaries.
+    pub(crate) fn spawn_inkling2(dir: PathBuf, max_pending: u64) -> io::Result<Store> {
+        Self::spawn_with_prefix(dir, max_pending, "ink2conv")
+    }
+
+    fn file_path(&self, conv: u64, rank: usize) -> PathBuf {
+        self.dir.join(format!("{}{conv:016x}_rank{rank}.ksp", self.prefix))
+    }
+
+    fn spawn_with_prefix(dir: PathBuf, max_pending: u64, prefix: &'static str) -> io::Result<Store> {
         std::fs::create_dir_all(&dir)?;
         let pending = Arc::new(AtomicU64::new(0));
         let (tx, rx) = mpsc::channel::<Job>();
@@ -753,7 +781,7 @@ impl Store {
                     }
                 }
             })?;
-        Ok(Store { dir, tx: Some(tx), written, failed, durable, pending, max_pending, pending_ops: waiting, write_delay_ms })
+        Ok(Store { dir, prefix, tx: Some(tx), written, failed, durable, pending, max_pending, pending_ops: waiting, write_delay_ms })
     }
 
     /// Enqueue the write of one snapshot: `tokens` + `payload` (bit-exact engine bytes).
@@ -768,7 +796,7 @@ impl Store {
         data.extend_from_slice(&fnv1a64(payload).to_le_bytes());
         data.extend_from_slice(payload);
         if let Some(tx) = &self.tx {
-            self.queue_write(tx, conv, path_for(&self.dir, conv, rank), total, data)?;
+            self.queue_write(tx, conv, self.file_path(conv, rank), total, data)?;
         }
         Ok(total)
     }
@@ -778,7 +806,7 @@ impl Store {
     pub fn put_prebuilt(&self, conv: u64, rank: usize, data: Vec<u8>) -> io::Result<u64> {
         let total = data.len() as u64;
         if let Some(tx) = &self.tx {
-            self.queue_write(tx, conv, path_for(&self.dir, conv, rank), total, data)?;
+            self.queue_write(tx, conv, self.file_path(conv, rank), total, data)?;
         }
         Ok(total)
     }
@@ -832,6 +860,10 @@ impl Store {
     /// adopt-then-cap. An unreadable directory is "nothing adopted", never an error: the cache tier must not
     /// fail a boot.
     pub fn boot_scan(&self, rank: usize, max_tokens: u64, ck_bytes: u64) -> BootScan {
+        self.boot_scan_with(rank, |path, len| boot_validate(path, len, max_tokens, ck_bytes))
+    }
+
+    pub(crate) fn boot_scan_with(&self, rank: usize, validate: impl Fn(&Path, u64) -> Option<Snap>) -> BootScan {
         let mut out = BootScan::default();
         let rd = match std::fs::read_dir(&self.dir) { Ok(r) => r, Err(_) => return out };
         let mut files: Vec<(String, PathBuf, u64)> = Vec::new();
@@ -844,10 +876,10 @@ impl Store {
         }
         files.sort_by(|a, b| a.0.cmp(&b.0)); // no FS order reaches the (replicated) outcome
         for (name, path, len) in files {
-            let sweep = match owner_of(&name, rank) {
+            let sweep = match owner_of(&name, self.prefix, rank) {
                 Owner::Foreign => false,
                 Owner::Sweep => true,
-                Owner::Ours(conv) => match boot_validate(&path, len, max_tokens, ck_bytes) {
+                Owner::Ours(conv) => match validate(&path, len) {
                     Some(mut s) => {
                         s.conv = conv;
                         out.adopted.push(s);
@@ -895,7 +927,7 @@ impl Store {
             if let Ok(md) = e.metadata() {
                 if !md.is_file() { continue; }
                 let name = e.file_name().to_string_lossy().into_owned();
-                if matches!(owner_of(&name, rank), Owner::Ours(_) | Owner::Sweep)
+                if matches!(owner_of(&name, self.prefix, rank), Owner::Ours(_) | Owner::Sweep)
                     && std::fs::remove_file(e.path()).is_ok()
                 {
                     rep.swept += 1;
@@ -913,7 +945,7 @@ impl Store {
     /// Job::Write (tmp + rename); no queue, so no `max_pending` pressure — the TP path has
     /// at most one capture in flight at a time by construction (admission is serial).
     pub fn put_sync(&self, conv: u64, rank: usize, data: &[u8]) -> io::Result<u64> {
-        let path = path_for(&self.dir, conv, rank);
+        let path = self.file_path(conv, rank);
         let tmp = path.with_extension("ksp.part");
         {
             let mut f = std::fs::File::create(&tmp)?;
@@ -933,7 +965,7 @@ impl Store {
     /// exactly like `get` (the caller counts the miss and never fails the round).
     pub fn read_at(&self, conv: u64, rank: usize, off: u64, len: usize) -> io::Result<Vec<u8>> {
         use std::io::Seek;
-        let mut f = std::fs::File::open(path_for(&self.dir, conv, rank))?;
+        let mut f = std::fs::File::open(self.file_path(conv, rank))?;
         f.seek(std::io::SeekFrom::Start(off))?;
         let mut out = vec![0u8; len];
         f.read_exact(&mut out)?;
@@ -943,30 +975,34 @@ impl Store {
     /// Synchronous read for a restore: tokens + payload; Err on any miss/corruption (the caller
     /// falls back to re-prefill and counts the miss).
     pub fn get(&self, conv: u64, rank: usize) -> io::Result<(u64, Vec<u8>)> {
-        let path = path_for(&self.dir, conv, rank);
-        let mut f = std::fs::File::open(&path)?;
-        let mut hdr = [0u8; 36];
-        f.read_exact(&mut hdr)?;
-        if &hdr[0..8] != MAGIC {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad magic"));
+        self.get_file(conv, rank, None)
+    }
+
+    /// A caller with a host budget can require the indexed size before allocating the read buffer.
+    pub(crate) fn get_expected(&self, conv: u64, rank: usize, bytes: u64) -> io::Result<(u64, Vec<u8>)> {
+        self.get_file(conv, rank, Some(bytes))
+    }
+
+    fn get_file(&self, conv: u64, rank: usize, expected: Option<u64>) -> io::Result<(u64, Vec<u8>)> {
+        let mut file = std::fs::File::open(self.file_path(conv, rank))?;
+        let size = file.metadata()?.len();
+        if expected.is_some_and(|bytes| size != bytes) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "spill file changed size since indexing"));
         }
-        let tokens = u64::from_le_bytes(hdr[12..20].try_into().unwrap());
-        let plen = u64::from_le_bytes(hdr[20..28].try_into().unwrap()) as usize;
-        let crc = u64::from_le_bytes(hdr[28..36].try_into().unwrap());
-        if plen as u64 > MAX_PAYLOAD_BYTES {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "len absurd"));
-        }
-        let mut payload = vec![0u8; plen];
-        f.read_exact(&mut payload)?;
-        if fnv1a64(&payload) != crc {
+        let header = read_envelope(&mut file, size)?;
+        let mut payload = Vec::new();
+        payload.try_reserve_exact(header.payload_bytes).map_err(io::Error::other)?;
+        payload.resize(header.payload_bytes, 0);
+        file.read_exact(&mut payload)?;
+        if fnv1a64(&payload) != header.checksum {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "crc mismatch"));
         }
-        Ok((tokens, payload))
+        Ok((header.tokens, payload))
     }
 
     pub fn remove(&self, conv: u64, rank: usize) {
         if let Some(tx) = &self.tx {
-            let _ = tx.send(Job::Delete { path: path_for(&self.dir, conv, rank) });
+            let _ = tx.send(Job::Delete { path: self.file_path(conv, rank) });
         }
     }
 }

@@ -68,6 +68,17 @@ impl Codec {
         Ok(Manifest { depth, images, data_start: MANIFEST_BYTES + 4 * depth + IMAGE_BYTES * images })
     }
 
+    fn boot_record(&self, path: &std::path::Path, len: u64) -> Option<kv_spill::Snap> {
+        use std::io::Read;
+        let mut file = std::fs::File::open(path).ok()?;
+        let outer = kv_spill::read_envelope(&mut file, len).ok()?;
+        let mut header = [0; MANIFEST_BYTES];
+        file.read_exact(&mut header).ok()?;
+        let manifest = self.manifest(&header, len).ok()?;
+        if outer.tokens != manifest.depth as u64 { return None; }
+        Some(kv_spill::Snap { tokens: outer.tokens, bytes: len, ..Default::default() })
+    }
+
     fn start_file(&self, tokens: &[u32], images: &[Image]) -> Result<Vec<u8>> {
         let bytes = self.file_size(tokens.len(), images.len())?;
         let mut data = Vec::new();
@@ -161,6 +172,109 @@ impl Codec {
     }
 }
 
+pub(in crate::inkling2) struct SpillConfig {
+    dir: std::path::PathBuf,
+    cap: u64,
+}
+
+impl SpillConfig {
+    pub(in crate::inkling2) fn from_opts(
+        tp: usize, fp8: bool, prefix: bool, spec: Option<&crate::inkling2::mtp::serve::SpecOpts>,
+    ) -> Result<Option<Self>> {
+        let mode = crate::opts::var(crate::opt!("kv-spill"))
+            .unwrap_or_else(|_| crate::opt!("kv-spill").def().def.to_string());
+        let cap = crate::opts::ranged(crate::opt!("kv-spill-gb"))
+            .map_err(|e| anyhow::anyhow!("{e}"))? as u64;
+        if mode == "off" || cap == 0 { return Ok(None); }
+        ensure!(tp == 1, "Inkling --kv-spill requires TP1");
+        ensure!(!fp8, "Inkling --kv-spill requires FP16 KV");
+        ensure!(prefix, "Inkling --kv-spill requires --prefix-cache on");
+        ensure!(crate::kv_vmm::requested_mode() == Some(crate::kv_vmm::Mode::Lazy),
+            "Inkling --kv-spill requires --kv-pool lazy");
+        ensure!(!spec.is_some_and(|o| o.dwarp.is_none() && o.draft_dir.is_some()),
+            "Inkling --kv-spill does not support DFlash2");
+        let dir = if mode == "auto" { "/tmp/gb10_kv_spill".into() } else { mode.into() };
+        Ok(Some(Self { dir, cap: cap << 30 }))
+    }
+}
+
+pub(super) struct SpillState {
+    store: kv_spill::Store,
+    policy: kv_spill::Policy,
+    codec: Codec,
+    floor: u64,
+}
+
+impl SpillState {
+    pub(super) fn boot(
+        cfg: SpillConfig, g: &GpuModel, lane: &Lane, spec: Option<&crate::inkling2::mtp::serve::SpecState>,
+        spec_opts: Option<&crate::inkling2::mtp::serve::SpecOpts>, model_dir: &std::path::Path, fit_floor: u64,
+    ) -> Result<Self> {
+        use sha2::{Digest, Sha256};
+        let row_bytes: Vec<_> = lane.pooled_planes().map(|p| p.row_bytes).collect();
+        ensure!(!row_bytes.is_empty(), "Inkling spill needs pooled target planes");
+        let mut snapshot_bytes = g.spill_snapshot_sizes(lane);
+        let kind = if let Some(spec) = spec { spec.spill_snapshot_sizes(&mut snapshot_bytes)? } else { "plain" };
+
+        let mut digest = Sha256::new();
+        // Ordered shapes, logical slot split and effective compute options. A new source or kernel build
+        // invalidates records conservatively, including changes to how saved state is interpreted.
+        let runtime = format!("{:?}|{}|{}|{}|{kind}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{spec_opts:?}",
+            g.cfg, lane.max_ctx, super::SWA_CAP, super::prefix::WIN, lane.cap, row_bytes, snapshot_bytes,
+            g.expert_native, g.attn_single_pass, g.decode_tc,
+            crate::inkling2::gpu::head::lm_head_bf12(), g.attn_dtype,
+            crate::inkling2::tp::kern::mr_tc_mode(), crate::kelly_sched::chunked_prefill_mode());
+        digest.update(runtime);
+        digest.update(env!("SOURCE_BUILD_ID").as_bytes());
+        digest.update(env!("KERNEL_BUILD_ID").as_bytes());
+        digest.update(crate::inkling2::gpu::moe::adamoe_mass().to_bits().to_le_bytes());
+        digest.update(crate::inkling2::gpu::moe::tail_skip().to_bits().to_le_bytes());
+        digest.update([u8::from(crate::inkling2::gpu::moe::mxfp8_to_nvfp4())]);
+        pack_identity(&mut digest, model_dir)?;
+        if let Some(dwarp) = spec_opts.and_then(|o| o.dwarp.as_ref()) {
+            pack_identity(&mut digest, &dwarp.dir)?;
+        }
+        let codec = Codec::new(digest.finalize().into(), lane.max_ctx, row_bytes, snapshot_bytes);
+        let max_pending = (cfg.cap / 4).max(10 << 30);
+        let store = kv_spill::Store::spawn_inkling2(cfg.dir.clone(), max_pending)
+            .map_err(|e| anyhow::anyhow!("Inkling --kv-spill cannot open {}: {e}", cfg.dir.display()))?;
+        let mut policy = kv_spill::Policy::new(cfg.cap);
+        let scan = store.boot_scan_with(0, |path, len| codec.boot_record(path, len));
+        let report = store.boot_finish(&mut policy, 0, scan);
+        let floor = fit_floor.max(crate::memwatch::watchdog_floor_bytes());
+        crate::boot_report::notice(&format!(
+            "Inkling KV spill: {} cap={} GiB, pending={} GiB, adopted={} ({} B), swept={}, evicted={}",
+            cfg.dir.display(), cfg.cap >> 30, max_pending >> 30, report.adopted,
+            report.adopted_bytes, report.swept, report.evicted));
+        Ok(Self { store, policy, codec, floor })
+    }
+}
+
+/// A spill is local to this installed pack. File identity metadata detects replacements and edits
+/// without reading GiBs of weights at startup. Exact prompt tokens are still validated per restore.
+fn pack_identity(digest: &mut sha2::Sha256, dir: &std::path::Path) -> Result<()> {
+    use sha2::Digest;
+    use std::os::unix::fs::MetadataExt;
+    let mut paths = std::fs::read_dir(dir)?
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    paths.sort_unstable();
+    for path in paths {
+        if !matches!(path.extension().and_then(|e| e.to_str()), Some("safetensors" | "json" | "jinja")) {
+            continue;
+        }
+        let name = path.file_name().unwrap().as_encoded_bytes();
+        let m = path.metadata()?;
+        digest.update((name.len() as u64).to_le_bytes());
+        digest.update(name);
+        for n in [m.dev(), m.ino(), m.len(), m.mtime() as u64, m.mtime_nsec() as u64,
+                  m.ctime() as u64, m.ctime_nsec() as u64] {
+            digest.update(n.to_le_bytes());
+        }
+    }
+    Ok(())
+}
+
 fn word(bytes: &[u8]) -> u64 { u64::from_le_bytes(bytes.try_into().unwrap()) }
 
 pub(super) fn synchronize(g: &GpuModel) -> Result<()> {
@@ -203,11 +317,21 @@ mod tests {
 
         let n = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let dir = std::env::temp_dir().join(format!("ink2-spill-test-{}-{n}", std::process::id()));
-        let store = kv_spill::Store::spawn(dir.clone())?;
+        let store = kv_spill::Store::spawn_inkling2(dir.clone(), 4 << 30)?;
+        let exl3 = kv_spill::Store::spawn(dir.clone())?;
+        let foreign_file = dir.join("conv000000000000002c_rank0.ksp");
+        std::fs::write(&foreign_file, b"foreign namespace")?;
         let result = (|| -> Result<()> {
             assert_eq!(store.put_prebuilt(44, 0, file)?, c.file_size(3, 1)? as u64);
             assert!(store.await_durable(44, 5.0));
-            let (depth, payload) = store.get(44, 0)?;
+            let scan = store.boot_scan_with(0, |p, len| c.boot_record(p, len));
+            assert_eq!(scan.adopted.len(), 1);
+            assert_eq!(scan.adopted[0].conv, 44);
+            assert!(foreign_file.exists());
+            let inkling_file = dir.join("ink2conv000000000000002c_rank0.ksp");
+            assert_eq!(exl3.boot_sweep_all(0).swept, 1);
+            assert!(inkling_file.exists());
+            let (depth, payload) = store.get_expected(44, 0, c.file_size(3, 1)? as u64)?;
             assert_eq!(c.check(&payload, depth, &prompt, &img)?, 3);
             let m = c.manifest(&payload, HEADER_LEN + payload.len() as u64)?;
             assert_eq!(&payload[m.data_start..], &data);
@@ -220,6 +344,7 @@ mod tests {
             Ok(())
         })();
         drop(store);
+        drop(exl3);
         std::fs::remove_dir_all(dir)?;
         result
     }

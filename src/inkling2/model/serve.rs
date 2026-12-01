@@ -17,6 +17,7 @@ use super::super::vision::serve::{TowerCache, VisionReq};
 use super::super::serve::metrics as mt;
 use super::lazy::{admission_extent, requested_bytes, Fit, Layout, LazyKv};
 use super::prefix::{Entry, Snap};
+use super::spill::{SpillConfig, SpillState};
 use crate::copy_span::{CopySpan, CopySpanCfg};
 use crate::inkling2::mtp::serve::SpecSnap;
 use super::{GpuModel, Lane, Seg, TopK128Row, Work, CHUNK, MAX_OUT};
@@ -55,6 +56,7 @@ struct WorkerState {
     spec: Option<crate::inkling2::mtp::serve::SpecState>,
     vis: Option<VisionGpu>,
     pool: Option<KvVmm>,
+    spill: Option<SpillState>,
     g: GpuModel,
 }
 
@@ -229,6 +231,7 @@ impl GpuForward {
     #[allow(clippy::too_many_arguments)]
     pub fn start_model(mut g: GpuModel, pending_tp: Option<crate::inkling2::tp::launch::PendingHeadTp>, dir: &Path, lanes: usize, max_ctx: usize, decode_tc: bool, prefix_on: bool, attn_single_pass: bool,
                        spec: Option<crate::inkling2::mtp::serve::SpecOpts>, image_max_tokens: usize, copy_span_on: bool, history_drafts_on: bool) -> Result<GpuForward> {
+        let spill_cfg = SpillConfig::from_opts(g.rank.world, g.kv_fp8, prefix_on, spec.as_ref())?;
         let dev = g.dev.clone();
         let name = match g.rank.world {
             1 => "inkling2-gpu-tp1",
@@ -266,7 +269,7 @@ impl GpuForward {
             dev.bind_to_thread()?;
             Some(KvVmm::new(mode, dev.ordinal(), bytes)?)
         } else { None };
-        let mut state = WorkerState { ws, lanes: Vec::with_capacity(lanes), spec: None, vis, pool, g };
+        let mut state = WorkerState { ws, lanes: Vec::with_capacity(lanes), spec: None, vis, pool, spill: None, g };
         for i in 0..lanes {
             state.lanes.push(state.g.new_lane_with_pool(max_ctx, state.pool.as_mut())?);
             super::allocation_sample(&dev, "target-lane", Some(i));
@@ -275,6 +278,7 @@ impl GpuForward {
         let eos = state.g.cfg.eos.clone();
         let (tx, rx) = channel::<Req>();
         let eos2 = eos.clone();
+        let spill_spec_opts = spill_cfg.as_ref().and(spec.as_ref()).cloned();
         state.spec = match spec {
             Some(o) => {
                 let g = &state.g;
@@ -291,13 +295,18 @@ impl GpuForward {
             }
             None => None,
         };
-        let layout = if let Some(fit) = fit {
+        let layout = if let Some(fit) = fit.as_ref() {
             let planes = state.lanes.iter().map(|lane| lane.pooled_planes().collect()).collect();
             let mut kv = LazyKv::new(Layout::new(max_ctx, planes), state.pool.as_mut().unwrap(), &dev);
             kv.boot()?;
             fit.check(None)?;
             Some(kv.layout)
         } else { None };
+        if let Some(cfg) = spill_cfg {
+            let floor = fit.as_ref().ok_or_else(|| anyhow!("Inkling spill requires Lazy KV"))?.floor_bytes();
+            state.spill = Some(SpillState::boot(cfg, &state.g, &state.lanes[0], state.spec.as_ref(),
+                spill_spec_opts.as_ref(), dir, floor)?);
+        }
         super::allocation_sample(&dev, "ready", None);
         let vision = state.vis.is_some();
         let copy_rec = if copy_span_on && history_drafts_on {
@@ -392,7 +401,7 @@ macro_rules! pool_try {
 
 fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: bool, copy_span_on: bool,
           mut copy_rec: Option<crate::copy_record::CopyRecord>, layout: Option<Layout>) {
-    let WorkerState { g, ws, lanes, spec, vis, pool } = &mut state;
+    let WorkerState { g, ws, lanes, spec, vis, pool, spill: _ } = &mut state;
     // the loop below is v0.8.2's, written against owned locals: rebind the borrows mutably
     let (mut ws, mut lanes, mut spec, mut vis) = (ws, lanes, spec, vis);
     let mut lazy = layout.map(|layout| LazyKv::new(layout, pool.as_mut().unwrap(), &g.dev));

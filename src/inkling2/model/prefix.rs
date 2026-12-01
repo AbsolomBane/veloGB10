@@ -69,16 +69,27 @@ fn copy_rows(cache: u64, cap: usize, snap: u64, a: usize, b: usize, to_snap: boo
 }
 
 impl GpuModel {
+    fn snapshot_kv_bytes(&self, lane: &Lane, slot: usize) -> Option<usize> {
+        let c = &self.cfg;
+        let layer = if slot < c.layers { slot } else { c.loop_start + (slot - c.layers) % c.loop_len() };
+        c.is_sliding[layer].then(|| 2 * WIN * rowb(lane, slot))
+    }
+
+    pub(super) fn spill_snapshot_sizes(&self, lane: &Lane) -> Vec<usize> {
+        (0..self.cfg.visits()).filter_map(|slot| self.snapshot_kv_bytes(lane, slot))
+            .chain(lane.ring.iter().map(|rings| rings.iter().map(|r| r.len() * 4).sum()))
+            .collect()
+    }
+
     pub fn new_snap(&self, lane: &Lane) -> Result<Snap> {
         let n = self.cfg.visits();
         let mut kv = Vec::with_capacity(n);
         let mut ks_vs = Vec::with_capacity(n);
         let mut rings = Vec::with_capacity(n);
         for slot in 0..n {
-            let l = if slot < self.cfg.layers { slot } else { self.cfg.loop_start + (slot - self.cfg.layers) % self.cfg.loop_len() };
-            let sl = self.cfg.is_sliding[l];
-            kv.push(if sl { Some(self.dev.alloc_zeros::<u16>(2 * WIN * rowb(lane, slot) / 2)?) } else { None });
-            ks_vs.push(if sl && lane.kv_fp8 { Some(self.dev.alloc_zeros::<f32>(2 * WIN * lane.nkv)?) } else { None });
+            let bytes = self.snapshot_kv_bytes(lane, slot);
+            kv.push(bytes.map(|n| self.dev.alloc_zeros::<u16>(n / 2)).transpose()?);
+            ks_vs.push(if bytes.is_some() && lane.kv_fp8 { Some(self.dev.alloc_zeros::<f32>(2 * WIN * lane.nkv)?) } else { None });
             let tot: usize = lane.ring[slot].iter().map(|r| r.len()).sum();
             rings.push(self.dev.alloc_zeros::<f32>(tot)?);
         }

@@ -56,6 +56,8 @@ impl Fit {
         Self { fixed, serving, floor }
     }
 
+    pub(super) fn floor_bytes(&self) -> u64 { self.floor }
+
     pub(super) fn check(&self, pool_to_allocate: Option<usize>) -> Result<()> {
         let available = crate::memwatch::mem_available_bytes().ok_or_else(|| anyhow::anyhow!("Inkling-2 Lazy fit: MemAvailable is unavailable"))?;
         let pending = pool_to_allocate.map_or(0, |bytes| bytes.div_ceil(PAGE) * PAGE + self.fixed);

@@ -130,6 +130,15 @@ pub struct MtpLane {
 }
 
 impl MtpLane {
+    pub(super) fn spill_snapshot_sizes(&self, out: &mut Vec<usize>) -> Result<()> {
+        ensure!(!self.kv_fp8, "Inkling spill needs non-FP8 drafter KV");
+        for (k, v) in self.kc.iter().zip(&self.vc) {
+            out.extend([k.len() * 2, v.len() * 2]);
+        }
+        out.push(self.frnn.len() * 2);
+        Ok(())
+    }
+
     /// The drafter's planes are not pooled: its full-attention layer is a fixed ring of at most `MTP_FULL_CAP` rows
     /// (v0.8.2), so the lazy pool only backs the target's full-attention planes.
     pub(super) fn pooled_planes(&self) -> impl Iterator<Item = crate::inkling2::kv::PoolPlane> + '_ {
