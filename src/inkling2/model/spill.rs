@@ -507,19 +507,78 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    const TARGET: usize = 40 * 2 * 1024 * 2048 + 48 * 32 * (2 * 1024 + 2 * 2304) * 4;
-    const BUNDLED: usize = TARGET + (2 * 2048 + 32_768) * 2 * 2048 + 2304 * 2;
-    const DWARP: usize = TARGET + (3 * 2048 + 32_768) * 2 * 2048 + 2304 * 2 * 2;
+    const ROW: usize = 2048;
+    const LOCAL: usize = 2048 * ROW;
+    const FULL: usize = 32_768 * ROW;
+    const COND: usize = 2304 * 2;
+
+    fn mini_codec(draft: &[usize]) -> Codec {
+        let mut snapshot = vec![2 * 1024 * ROW; 40];
+        snapshot.extend([32 * (2 * 1024 + 2 * 2304) * 4; 48]);
+        snapshot.extend_from_slice(draft);
+        Codec::new([1; 32], 1_048_576, vec![ROW; 16], snapshot)
+    }
+
+    fn mini_cases() -> [(Codec, usize, usize, usize, usize); 3] {
+        let plain = mini_codec(&[]);
+        let mtp = mini_codec(&[LOCAL, LOCAL, FULL, FULL, LOCAL, LOCAL, COND]);
+        let dwarp = mini_codec(&[LOCAL, LOCAL, LOCAL, LOCAL, FULL, FULL, LOCAL, LOCAL, COND, COND]);
+        [
+            (plain, 88, 208_666_624, 8_799_649_884, 517_856),
+            (mtp, 95, 359_666_176, 8_950_649_436, 513_249),
+            (dwarp, 98, 368_059_392, 8_959_042_652, 512_993),
+        ]
+    }
 
     #[test]
-    fn v082_mini_files_fit_at_262k_but_not_full_window() {
-        assert_eq!((TARGET, BUNDLED, DWARP), (208_666_624, 359_666_176, 368_059_392));
-        for snapshot in [TARGET, BUNDLED, DWARP] {
-            let c = Codec::new([1; 32], 1_048_576, vec![2048; 16], vec![snapshot]);
-            assert_eq!(c.file_size(262_144, 0).unwrap(), 92 + 32_772 * 262_144 + snapshot);
-            assert!(c.file_size(600_000, 0).is_err());
-            assert!(c.file_size(1_048_575, 0).is_err());
+    fn v082_mini_uses_target_rows_and_ordered_snapshot_sizes() -> Result<()> {
+        for (c, regions, fixed, file_262k, _) in mini_cases() {
+            assert_eq!(c.row_bytes, vec![ROW; 16]);
+            assert_eq!(c.snapshot_bytes.len(), regions);
+            assert_eq!(c.snapshot_size(), fixed);
+            assert_eq!(c.file_size(262_144, 0)?, file_262k);
+            assert_eq!(c.file_size(4097, 2)? - c.file_size(4097, 0)?, 48);
         }
+        let short = Region::ring(0, FULL, 4097, ROW);
+        let wrapped = Region::ring(0, FULL, 32_769, ROW);
+        assert_eq!((short.bytes, short.initialized), (FULL, 4097 * ROW));
+        assert_eq!((wrapped.bytes, wrapped.initialized), (FULL, FULL));
+        Ok(())
+    }
+
+    #[test]
+    fn reader_limit_is_enforced_before_allocation() -> Result<()> {
+        for (c, _, _, _, last) in mini_cases() {
+            assert!(c.file_size(last, 0)? as u64 - HEADER_LEN <= MAX_PAYLOAD_BYTES);
+            assert!(c.file_size(last + 1, 0).is_err());
+            assert!(c.file_size(1_048_575, 0).is_err());
+            assert!(c.file_size(0, 0).is_err());
+        }
+        let shallow = Codec::new([1; 32], 8, vec![2, 2], vec![12]);
+        assert!(shallow.file_size(6, 0).is_ok());
+        assert!(shallow.file_size(7, 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn image_identity_checks_every_tuple() -> Result<()> {
+        let c = Codec::new([1; 32], 64, vec![1], vec![4]);
+        let prompt: Vec<u32> = (0..33).collect();
+        let images: Vec<Image> = (0..12).map(|i| (i * 2, 2, i as u64)).collect();
+        let key = c.key(&prompt[..32], &images);
+        let mut file = c.start_file(&prompt[..32], &images)?;
+        file.resize(c.file_size(32, images.len())?, 0);
+        let payload = &file[HEADER_LEN as usize..];
+
+        assert_eq!(c.check(payload, 32, &prompt, &images)?, 32);
+        let mut changed = images.clone();
+        changed[9].2 ^= 1;
+        assert_ne!(key, c.key(&prompt[..32], &changed));
+        assert!(c.check(payload, 32, &prompt, &changed).is_err());
+        assert!(c.check(payload, 32, &prompt, &images[..11]).is_err());
+        changed[9] = (32, 1, images[9].2);
+        assert!(c.check(payload, 32, &prompt, &changed).is_err());
+        Ok(())
     }
 
     #[test]
@@ -529,7 +588,7 @@ mod tests {
         let prompt = [8, 7, 6, 5];
         let img = [(1, 2, 19)];
         let mut file = c.start_file(&ids, &img)?;
-        let data = [42; 24];
+        let data: [u8; 24] = std::array::from_fn(|i| i as u8);
         file.extend_from_slice(&data);
         kv_spill::finalize_header(&mut file, 3);
 
@@ -540,16 +599,28 @@ mod tests {
         let foreign_file = dir.join("conv000000000000002c_rank0.ksp");
         std::fs::write(&foreign_file, b"foreign namespace")?;
         let result = (|| -> Result<()> {
-            assert_eq!(store.put_prebuilt(44, 0, file)?, c.file_size(3, 1)? as u64);
+            let bytes = c.file_size(3, 1)? as u64;
+            assert!(!store.has_durable_file(44, 0, bytes, 3));
+            assert_eq!(store.put_prebuilt(44, 0, file)?, bytes);
             assert!(store.await_durable(44, 5.0));
+            assert!(store.has_durable_file(44, 0, bytes, 3));
+            assert!(!store.has_durable_file(44, 0, bytes, 4));
+            assert!(store.get_expected(44, 0, bytes + 1).is_err());
+
+            let inkling_temp = dir.join("conv000000000000002a_rank0.iksp.part");
+            let exl3_temp = dir.join("conv000000000000002a_rank0.ksp.part");
+            std::fs::write(&inkling_temp, b"stale Inkling temp")?;
+            std::fs::write(&exl3_temp, b"EXL3 temp")?;
             let scan = store.boot_scan_with(0, |p, len| c.boot_record(p, len));
             assert_eq!(scan.adopted.len(), 1);
             assert_eq!(scan.adopted[0].conv, 44);
-            assert!(foreign_file.exists());
+            assert_eq!(scan.swept, 1);
+            assert!(foreign_file.exists() && exl3_temp.exists());
+            assert!(!inkling_temp.exists());
             let inkling_file = dir.join("conv000000000000002c_rank0.iksp");
-            assert_eq!(exl3.boot_sweep_all(0).swept, 1);
+            assert_eq!(exl3.boot_sweep_all(0).swept, 2);
             assert!(inkling_file.exists());
-            let (depth, payload) = store.get_expected(44, 0, c.file_size(3, 1)? as u64)?;
+            let (depth, payload) = store.get_expected(44, 0, bytes)?;
             assert_eq!(c.check(&payload, depth, &prompt, &img)?, 3);
             let m = c.manifest(&payload, HEADER_LEN + payload.len() as u64)?;
             assert_eq!(&payload[m.data_start..], &data);
@@ -558,6 +629,10 @@ mod tests {
             assert!(c.check(&payload, depth, &prompt, &[(1, 2, 20)]).is_err());
             let foreign = Codec::new([2; 32], 256, vec![2, 2], vec![12]);
             assert!(foreign.check(&payload, depth, &prompt, &img).is_err());
+            assert!(foreign.boot_record(&inkling_file, bytes).is_none());
+            let incompatible_shape = Codec::new([1; 32], 256, vec![2, 2], vec![16]);
+            assert!(incompatible_shape.boot_record(&inkling_file, bytes).is_none());
+            assert!(incompatible_shape.check(&payload, depth, &prompt, &img).is_err());
             assert!(c.check(&payload[..payload.len() - 1], depth, &prompt, &img).is_err());
             Ok(())
         })();
