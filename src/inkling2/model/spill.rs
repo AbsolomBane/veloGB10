@@ -204,20 +204,33 @@ pub(in crate::inkling2) struct SpillConfig {
 
 impl SpillConfig {
     pub(in crate::inkling2) fn from_opts(
-        tp: usize, fp8: bool, prefix: bool, spec: Option<&crate::inkling2::mtp::serve::SpecOpts>,
+        tp: usize, fp8: bool, prefix: bool, spec: Option<&crate::inkling2::mtp::serve::SpecOpts>, announce: bool,
     ) -> Result<Option<Self>> {
         let mode = crate::opts::var(crate::opt!("kv-spill"))
             .unwrap_or_else(|_| crate::opt!("kv-spill").def().def.to_string());
         let cap = crate::opts::ranged(crate::opt!("kv-spill-gb"))
             .map_err(|e| anyhow::anyhow!("{e}"))? as u64;
         if mode == "off" || cap == 0 { return Ok(None); }
-        ensure!(tp == 1, "Inkling --kv-spill requires TP1");
-        ensure!(!fp8, "Inkling --kv-spill requires FP16 KV");
-        ensure!(prefix, "Inkling --kv-spill requires --prefix-cache on");
-        ensure!(crate::kv_vmm::requested_mode() == Some(crate::kv_vmm::Mode::Lazy),
-            "Inkling --kv-spill requires --kv-pool lazy");
-        ensure!(!spec.is_some_and(|o| o.dwarp.is_none() && o.draft_dir.is_some()),
-            "Inkling --kv-spill does not support DFlash2");
+        let unsupported = if tp != 1 {
+            Some("requires TP1")
+        } else if fp8 {
+            Some("requires FP16 KV")
+        } else if !prefix {
+            Some("requires --prefix-cache on")
+        } else if crate::kv_vmm::requested_mode() != Some(crate::kv_vmm::Mode::Lazy) {
+            Some("requires --kv-pool lazy")
+        } else if spec.is_some_and(|o| o.dwarp.is_none() && o.draft_dir.is_some()) {
+            Some("does not support DFlash2")
+        } else {
+            None
+        };
+        if let Some(reason) = unsupported {
+            ensure!(mode == "auto", "Inkling --kv-spill {reason}");
+            if announce {
+                crate::boot_report::notice(&format!("Inkling --kv-spill auto {reason}, spill off"));
+            }
+            return Ok(None);
+        }
         let dir = if mode == "auto" { "/tmp/gb10_kv_spill".into() } else { mode.into() };
         Ok(Some(Self { dir, cap: cap << 30 }))
     }

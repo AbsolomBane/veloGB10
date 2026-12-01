@@ -231,7 +231,7 @@ impl GpuForward {
     #[allow(clippy::too_many_arguments)]
     pub fn start_model(mut g: GpuModel, pending_tp: Option<crate::inkling2::tp::launch::PendingHeadTp>, dir: &Path, lanes: usize, max_ctx: usize, decode_tc: bool, prefix_on: bool, attn_single_pass: bool,
                        spec: Option<crate::inkling2::mtp::serve::SpecOpts>, image_max_tokens: usize, copy_span_on: bool, history_drafts_on: bool) -> Result<GpuForward> {
-        let spill_cfg = SpillConfig::from_opts(g.rank.world, g.kv_fp8, prefix_on, spec.as_ref())?;
+        let spill_cfg = SpillConfig::from_opts(g.rank.world, g.kv_fp8, prefix_on, spec.as_ref(), true)?;
         let dev = g.dev.clone();
         let name = match g.rank.world {
             1 => "inkling2-gpu-tp1",
