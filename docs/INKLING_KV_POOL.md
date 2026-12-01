@@ -67,6 +67,13 @@ Aggregate decode, concurrent requests on the same server and pool:
 | 1 | 75.3 tok/s | 29.2 tok/s |
 | 2 | 113.0 tok/s | 52.2 tok/s |
 | 4 | 177.0 tok/s | 103.1 tok/s |
+| 8 ¹ | 233.2 tok/s | 125.8 tok/s |
+
+¹ Same 40 GB pool with the TP1 lazy lane cap raised from 4 to 8 in a test build (the branch keeps 4). The pool and
+fit check needed no other change; MemAvailable at boot was ~33 GiB instead of ~36. Going from 4 to 8 streams adds
+32% aggregate on code and 22% on prose, while each stream slows by about a third (code ~44 -> ~29 tok/s, prose
+~26 -> ~16 tok/s) and time to first token roughly doubles (to ~1 s). Four lanes suit interactive and agent use;
+eight suit batch work where only the total matters.
 
 Cold prefill, one stream: 2,326 tok/s at 1.3k tokens, 2,690 at 10k, 1,865 at 82k. Time to first token with four
 streams stayed under 1 s on these prompts.
