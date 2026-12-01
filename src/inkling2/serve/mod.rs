@@ -135,6 +135,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
         crate::boot_report::notice("--inkling2-attn-single-pass: prefill chunks use the single-pass f16 attention (Q and P rounded once to f16: faster long-context prefill, outputs differ slightly from the exact default)");
     }
     let spec = spec_opts(args, &su.mtp, Path::new(model_dir));
+    crate::metrics::kv_pool_init(su.lanes, su.settings.max_seq_len); // per-lane KV telemetry (velogb10_kv_lane_positions_*)
     let fwd = if su.tp >= 2 {
         // S-INK2-TP2: this box is the head (rank 0); the nodes run `--node` (zero-config)
         crate::kv_vmm::note_tp_role();

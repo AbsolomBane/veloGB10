@@ -317,6 +317,12 @@ fn run_worker(state: &mut WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_
     let v = g.vocab();
     let mut pending = VecDeque::<Pending>::new();
     loop {
+        // Per-lane KV telemetry, same series as the EXL3 / DSV41 servers (velogb10_kv_lane_positions_*):
+        // a running lane holds its position; an idle lane keeps its saved prefix for the prefix cache.
+        crate::metrics::kv_publish((0..n).map(|i| match act[i] {
+            Some(_) => (lanes[i].pos, 0),
+            None => (0, cache[i].as_ref().map_or(0, |e| e.toks.len())),
+        }));
         if let Some(kv) = lazy.as_mut() {
             for i in 0..n {
                 if act[i].is_none() {
