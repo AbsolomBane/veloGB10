@@ -72,10 +72,16 @@ pub enum SpecSnap {
 }
 
 impl SpecSnap {
-    pub(in crate::inkling2) fn spill_regions(&self, depth: usize, out: &mut Vec<crate::inkling2::model::spill::Region>) -> anyhow::Result<()> {
+    pub(in crate::inkling2) fn spill_regions(&self, depth: usize, out: &mut Vec<crate::inkling2::model::spill::Region>) -> anyhow::Result<&'static str> {
         match self {
-            Self::Bundled(snap) => snap.spill_regions(depth, out),
-            Self::Dwarp(snap) => snap.spill_regions(depth, out),
+            Self::Bundled(snap) => {
+                snap.spill_regions(depth, out)?;
+                Ok("bundled")
+            }
+            Self::Dwarp(snap) => {
+                snap.spill_regions(depth, out)?;
+                Ok("dwarp")
+            }
             Self::DFlash2(_) => anyhow::bail!("Inkling spill does not support DFlash2"),
         }
     }
@@ -195,20 +201,6 @@ impl SpecState {
             SpecBackend::Dwarp { dev, w, lanes, .. } => dev.commit_ctx(g.k, &mut w[li], &lanes[li], taps, m, p0),
         }
     }
-    pub(in crate::inkling2) fn spill_snapshot_sizes(&self, out: &mut Vec<usize>) -> anyhow::Result<&'static str> {
-        match &self.be {
-            SpecBackend::Bundled(sp) => {
-                sp.lanes[0].spill_snapshot_sizes(out)?;
-                Ok("bundled")
-            }
-            SpecBackend::Dwarp { lanes, .. } => {
-                lanes[0].spill_snapshot_sizes(out)?;
-                Ok("dwarp")
-            }
-            SpecBackend::DFlash2 { .. } => anyhow::bail!("Inkling spill does not support DFlash2"),
-        }
-    }
-
     pub fn new_snap(&self, g: &GpuModel, li: usize) -> anyhow::Result<SpecSnap> {
         match &self.be {
             SpecBackend::Bundled(sp) => Ok(SpecSnap::Bundled(sp.dev.new_snap(&g.dev, &sp.lanes[li])?)),

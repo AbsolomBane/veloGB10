@@ -75,12 +75,6 @@ impl GpuModel {
         c.is_sliding[layer].then(|| 2 * WIN * rowb(lane, slot))
     }
 
-    pub(super) fn spill_snapshot_sizes(&self, lane: &Lane) -> Vec<usize> {
-        (0..self.cfg.visits()).filter_map(|slot| self.snapshot_kv_bytes(lane, slot))
-            .chain(lane.ring.iter().map(|rings| rings.iter().map(|r| r.len() * 4).sum()))
-            .collect()
-    }
-
     pub fn new_snap(&self, lane: &Lane) -> Result<Snap> {
         let n = self.cfg.visits();
         let mut kv = Vec::with_capacity(n);

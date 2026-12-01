@@ -17,7 +17,7 @@ use super::super::vision::serve::{TowerCache, VisionReq};
 use super::super::serve::metrics as mt;
 use super::lazy::{admission_extent, requested_bytes, Fit, Layout, LazyKv};
 use super::prefix::{Entry, Snap};
-use super::spill::{SpillConfig, SpillState};
+use super::spill::{Snapshot, SpillConfig, SpillState};
 use crate::copy_span::{CopySpan, CopySpanCfg};
 use crate::inkling2::mtp::serve::SpecSnap;
 use super::{GpuModel, Lane, Seg, TopK128Row, Work, CHUNK, MAX_OUT};
@@ -302,11 +302,13 @@ impl GpuForward {
             fit.check(None)?;
             Some(kv.layout)
         } else { None };
-        if let Some(cfg) = spill_cfg {
+        let first_spare = if let Some(cfg) = spill_cfg {
             let floor = fit.as_ref().ok_or_else(|| anyhow!("Inkling spill requires Lazy KV"))?.floor_bytes();
-            state.spill = Some(SpillState::boot(cfg, &state.g, &state.lanes[0], state.spec.as_ref(),
-                spill_spec_opts.as_ref(), dir, floor)?);
-        }
+            let (spill, spare) = SpillState::boot(cfg, &state.g, &state.lanes[0], state.spec.as_ref(),
+                spill_spec_opts.as_ref(), dir, floor)?;
+            state.spill = Some(spill);
+            Some(spare)
+        } else { None };
         super::allocation_sample(&dev, "ready", None);
         let vision = state.vis.is_some();
         let copy_rec = if copy_span_on && history_drafts_on {
@@ -325,7 +327,7 @@ impl GpuForward {
             (pool.mode(), pool.pool_bytes(), pool.mapped_bytes(), pool.reserved_bytes())
         });
         std::thread::Builder::new().name("inkling2-gpu".into())
-            .spawn(move || worker(state, rx, eos2, prefix_on, copy_span_on, copy_rec, layout))?;
+            .spawn(move || worker(state, rx, eos2, prefix_on, copy_span_on, copy_rec, layout, first_spare))?;
         if let Some((mode, physical, mapped, reserved)) = pool_stats {
             kv_vmm::POOL_BYTES.store(physical as u64, Ordering::Relaxed);
             kv_vmm::MAPPED_BYTES.store(mapped as u64, Ordering::Relaxed);
@@ -418,7 +420,7 @@ macro_rules! pool_try {
 }
 
 fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: bool, copy_span_on: bool,
-          mut copy_rec: Option<crate::copy_record::CopyRecord>, layout: Option<Layout>) {
+          mut copy_rec: Option<crate::copy_record::CopyRecord>, layout: Option<Layout>, first_spare: Option<Snapshot>) {
     let WorkerState { g, ws, lanes, spec, vis, pool, spill } = &mut state;
     // the loop below is v0.8.2's, written against owned locals: rebind the borrows mutably
     let (mut ws, mut lanes, mut spec, mut vis) = (ws, lanes, spec, vis);
@@ -433,7 +435,8 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
     let mut act: Vec<Option<Active>> = (0..n).map(|_| None).collect();
     // prefix cache: the saved prompt end of each lane (valid while the lane has not started another prompt)
     let mut cache: Vec<Option<Entry>> = (0..n).map(|_| None).collect();
-    let mut spare: Vec<Option<(Snap, Option<SpecSnap>)>> = (0..n).map(|_| None).collect();
+    let mut spare: Vec<Option<Snapshot>> = (0..n).map(|_| None).collect();
+    spare[0] = first_spare;
     let mut last_use: Vec<u64> = vec![0; n];
     let mut tick = 0u64;
     // S5: each lane's image features for its prompt (lane-owned copies: the tower cache may evict while a long prompt

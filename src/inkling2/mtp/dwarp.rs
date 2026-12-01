@@ -455,16 +455,6 @@ pub struct DwarpLane {
 }
 
 impl DwarpLane {
-    pub(super) fn spill_snapshot_sizes(&self, out: &mut Vec<usize>) -> Result<()> {
-        ensure!(!self.kv_fp8, "Inkling spill needs non-FP8 drafter KV");
-        for (k, v) in self.kc.iter().zip(&self.vc) {
-            out.extend([k.len() * 2, v.len() * 2]);
-        }
-        out.push(self.frnn.len() * 2);
-        out.push(self.delta13b.len() * 2);
-        Ok(())
-    }
-
     pub fn reset_carry(&mut self) {
         self.carry_toks.clear();
         self.dyn_k = 8;

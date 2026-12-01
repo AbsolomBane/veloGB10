@@ -10,6 +10,7 @@ const VERSION: u32 = 1;
 const MANIFEST_BYTES: usize = 8 + 4 + 32 + 8 + 4;
 const IMAGE_BYTES: usize = 24;
 pub(super) type Image = (usize, usize, u64);
+pub(super) type Snapshot = (Snap, Option<SpecSnap>);
 
 /// One raw device span. Unused rows in a partially filled drafter ring are serialized as zeros.
 pub(in crate::inkling2) struct Region {
@@ -253,12 +254,18 @@ impl SpillState {
     pub(super) fn boot(
         cfg: SpillConfig, g: &GpuModel, lane: &Lane, spec: Option<&crate::inkling2::mtp::serve::SpecState>,
         spec_opts: Option<&crate::inkling2::mtp::serve::SpecOpts>, model_dir: &std::path::Path, fit_floor: u64,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Snapshot)> {
         use sha2::{Digest, Sha256};
         let row_bytes: Vec<_> = lane.pooled_planes().map(|p| p.row_bytes).collect();
         ensure!(!row_bytes.is_empty(), "Inkling spill needs pooled target planes");
-        let mut snapshot_bytes = g.spill_snapshot_sizes(lane);
-        let kind = if let Some(spec) = spec { spec.spill_snapshot_sizes(&mut snapshot_bytes)? } else { "plain" };
+        // Fit already budgets one snapshot per lane. Keep this actual snapshot as the first lane's
+        // spare so boot and transfer use the same region list, even if a backend omits a ring.
+        let target = g.new_snap(lane)?;
+        let draft = spec.map(|spec| spec.new_snap(g, lane.id)).transpose()?;
+        let mut regions = Vec::new();
+        target.spill_regions(&mut regions);
+        let kind = if let Some(draft) = &draft { draft.spill_regions(0, &mut regions)? } else { "plain" };
+        let snapshot_bytes: Vec<_> = regions.into_iter().map(|region| region.bytes).collect();
 
         let mut digest = Sha256::new();
         // Bind the ordered geometry and effective compute options to the installed model and kernel build.
@@ -289,7 +296,7 @@ impl SpillState {
             "Inkling KV spill: {} cap={} GiB, pending={} GiB, adopted={} ({} B), swept={}, evicted={}",
             cfg.dir.display(), cfg.cap >> 30, max_pending >> 30, report.adopted,
             report.adopted_bytes, report.swept, report.evicted));
-        Ok(Self { store, policy, codec, floor })
+        Ok((Self { store, policy, codec, floor }, (target, draft)))
     }
 }
 
