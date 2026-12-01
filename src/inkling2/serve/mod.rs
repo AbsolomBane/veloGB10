@@ -84,7 +84,7 @@ pub fn setup(args: &[String], model_dir: &str) -> Result<Setup> {
     // S-INK2-TP2 + Velo-Fabric TP3/TP6/TP8: TP1 / TP2 / TP3 / TP4 / TP6 / TP8; another count boots on the nearest one below it (AGENTS 1b-bis item 8)
     let tp = match tp_asked { 0 | 1 => 1, 2 => 2, 3 => 3, 4 | 5 => 4, 6 | 7 => 6, _ => 8 };
     if tp != tp_asked.max(1) { notices.push(format!("--tp {tp_asked}: the Inkling-2 model splits over 1, 2, 3, 4, 6 or 8 GB10s (24 query / 8 KV heads, 1152 MoE channels); serving TP={tp}")); }
-    let lane_limit = if tp == 1 && crate::kv_vmm::requested_mode() == Some(crate::kv_vmm::Mode::Lazy) { 4 } else { MAX_LANES };
+    let lane_limit = if tp == 1 && crate::kv_vmm::requested_mode() == Some(crate::kv_vmm::Mode::Lazy) { 8 } else { MAX_LANES };
     let lanes = lanes_requested.clamp(1, lane_limit);
     if lanes != lanes_requested {
         notices.push(format!("--max-batch {lanes_requested}: the Inkling-2 server runs at most {lane_limit} requests at once; booting with {lanes} lanes, further requests wait in the queue"));

@@ -40,7 +40,8 @@ Lazy mode rules:
   entry is dropped before any row it covers is unmapped.
 - A request that can never fit is refused; one that cannot fit yet waits, then gets a clean timeout;
   a running request that cannot grow ends with `finish=length`.
-- `--kv-pool lazy` without `--kv-pool-gb` is refused. TP > 1 keeps the stock allocation.
+- `--kv-pool lazy` without `--kv-pool-gb` is refused. TP1 lazy serves up to 8 lanes (default 4). TP > 1 keeps the
+  stock allocation.
 
 ## Correctness
 
@@ -69,8 +70,8 @@ Aggregate decode, concurrent requests on the same server and pool:
 | 4 | 177.0 tok/s | 103.1 tok/s |
 | 8 ¹ | 233.2 tok/s | 125.8 tok/s |
 
-¹ Same 40 GB pool with the TP1 lazy lane cap raised from 4 to 8 in a test build (the branch keeps 4). The pool and
-fit check needed no other change; MemAvailable at boot was ~33 GiB instead of ~36. Going from 4 to 8 streams adds
+¹ Same 40 GB pool with `--max-batch 8`. TP1 lazy now allows up to 8 lanes; 4 stays the default and the recommended
+profile (the 6-hour soak ran on 4; 8 lanes were measured with VeloBench only). The pool and fit check needed no other change; MemAvailable at boot was ~33 GiB instead of ~36. Going from 4 to 8 streams adds
 32% aggregate on code and 22% on prose, while each stream slows by about a third (code ~44 -> ~29 tok/s, prose
 ~26 -> ~16 tok/s) and time to first token roughly doubles (to ~1 s). Four lanes suit interactive and agent use;
 eight suit batch work where only the total matters.
