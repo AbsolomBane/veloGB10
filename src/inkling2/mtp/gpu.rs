@@ -35,11 +35,11 @@ const LSE_G: usize = 128;
 const FOLD_G: usize = 384;
 const SMP_G: usize = 128;
 const SMAX: usize = 64;
-const LOCAL_CAP: usize = 2048;
+pub(in crate::inkling2) const LOCAL_CAP: usize = 2048;
 /// Cap the drafter's full-attention KV ring at 32K tokens (wrapped with `cap_mask`):
 /// target verification still uses the full exact 1M-token KV cache (100% lossless), while capping
 /// the unsharded drafter ring saves ~16.6 GB/box at 4x1M and keeps draft latency bounded at long ctx.
-const MTP_FULL_CAP: usize = 32_768;
+pub(in crate::inkling2) const MTP_FULL_CAP: usize = 32_768;
 
 /// Store f32 rows `x` [m][d] as bf16 tap `slot` of `taps` [m][ntaps][d].
 pub fn tap_store(k: &Ink2Kernels, x: u64, taps: u64, d: usize, ntaps: usize, slot: usize, m: usize) -> Result<()> {
@@ -127,6 +127,14 @@ pub struct MtpLane {
     vs: Option<Vec<CudaSlice<f32>>>,
     cap: Vec<usize>,
     frnn: CudaSlice<u16>,
+}
+
+impl MtpLane {
+    /// The drafter's planes are not pooled: its full-attention layer is a fixed ring of at most `MTP_FULL_CAP` rows
+    /// (v0.8.2), so the lazy pool only backs the target's full-attention planes.
+    pub(super) fn pooled_planes(&self) -> impl Iterator<Item = crate::inkling2::kv::PoolPlane> + '_ {
+        std::iter::empty()
+    }
 }
 
 /// Prefix-cache snapshot of one drafter lane at a prompt end: the local layers' rings (whole) and f_rnn.

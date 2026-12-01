@@ -17,7 +17,7 @@ use anyhow::{ensure, Result};
 use cudarc::driver::{sys, CudaSlice, DeviceSlice};
 
 /// Rows of the sliding window kept per sliding slot.
-const WIN: usize = 1024;
+pub(super) const WIN: usize = 1024;
 /// Bytes of one K (or V) cache row of slot `slot` (8 heads x 128 x f16 at TP1; the rank's KV heads under TP).
 fn rowb(lane: &Lane, slot: usize) -> usize { lane.kc[slot].len() / lane.cap[slot] * 2 }
 
@@ -93,8 +93,8 @@ impl GpuModel {
                 ensure!(cap >= WIN && cap.is_power_of_two(), "sliding cache rows {cap}");
                 let a = p.saturating_sub(WIN);
                 let rb = rowb(lane, slot);
-                copy_rows(dp(&lane.kc[slot]), cap, dp(buf), a, p, to_snap, rb)?;
-                copy_rows(dp(&lane.vc[slot]), cap, dp(buf) + (WIN * rb) as u64, a, p, to_snap, rb)?;
+                copy_rows(lane.kc[slot].ptr(), cap, dp(buf), a, p, to_snap, rb)?;
+                copy_rows(lane.vc[slot].ptr(), cap, dp(buf) + (WIN * rb) as u64, a, p, to_snap, rb)?;
                 if let (Some(sb), Some(ks), Some(vs)) = (&snap.ks_vs[slot], &lane.ks, &lane.vs) {
                     let srb = lane.nkv * 4;
                     copy_rows(dp(&ks[slot]), cap, dp(sb), a, p, to_snap, srb)?;

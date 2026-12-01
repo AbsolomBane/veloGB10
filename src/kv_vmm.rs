@@ -19,6 +19,7 @@
 //!
 //! Off by default: `--kv-pool full|lazy`, pool size `--kv-pool-gb` (lazy; default = everything). One box only: on a TP
 //! rank the pool falls back to the stock allocation with one notice line (`mode_from_opts`).
+//! Inkling-2 uses Full on TP1 and falls back for Lazy.
 //!
 //! Contributed by @AbsolomBane (veloGB10 #43); design notes in docs/KV_POOL.md.
 
@@ -59,15 +60,14 @@ pub fn mode_from_opts() -> Option<Mode> {
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 /// Set once a process knows it is a TP rank (the builder and the TP load both say so, before any plane exists).
 static TP_ROLE: AtomicBool = AtomicBool::new(false);
-/// What backs this process's position planes (0 = stock allocation, 1 = full pool, 2 = lazy pool): set by the EXL3 load.
+/// What backs this process's position planes (0 = stock allocation, 1 = full pool, 2 = lazy pool).
 static ENGAGED: AtomicU64 = AtomicU64::new(0);
-/// Why an asked-for pool is not running: 0 = it runs or was not asked, 1 = TP rank, 2 = this model is not served by
-/// pool-backed planes (the pool is an EXL3 position-plane feature).
+/// Why an asked-for pool is not running: 0 = no fallback, 1 = TP, 2 = unsupported model.
 static FALLBACK: AtomicU64 = AtomicU64::new(0);
 
 /// This process is a TP rank: an asked-for pool falls back to the stock allocation.
 pub fn note_tp_role() { TP_ROLE.store(true, Relaxed); }
-/// The EXL3 load built the pool behind its position planes.
+/// The engine built the pool behind its position planes.
 pub fn note_engaged(m: Mode) { ENGAGED.store(if m == Mode::Lazy { 2 } else { 1 }, Relaxed); }
 /// 0 = stock, 1 = full, 2 = lazy: what backs the planes now (the `velogb10_kv_vmm_mode` gauge).
 pub fn engaged() -> u64 { ENGAGED.load(Relaxed) }
@@ -83,17 +83,20 @@ pub fn fallback_line(asked: Option<Mode>, engaged: u64, tp: bool) -> Option<(u64
         (1, format!("--kv-pool {name} asked on a TP rank: served with the standard per-lane KV allocation (the shared pool \
                      runs on one box only so far: a full pool would end a lane on one rank only); /metrics velogb10_kv_vmm_fallback"))
     } else {
-        (2, format!("--kv-pool {name} asked, but this model is not served by the EXL3 position planes the pool backs: served \
+        (2, format!("--kv-pool {name} asked, but this model does not support pool-backed position planes: served \
                      with its standard KV allocation; /metrics velogb10_kv_vmm_fallback"))
     })
+}
+
+fn claim_fallback(fallback: &AtomicU64, reason: u64) -> bool {
+    fallback.compare_exchange(0, reason, Relaxed, Relaxed).is_ok()
 }
 
 /// Called once when the HTTP API binds (every server): the notice and the gauge for an asked-for pool that is not
 /// running here. Never refuses (AGENTS 1b-bis(8)).
 pub fn bind_notice() {
     if let Some((why, line)) = fallback_line(requested_mode(), engaged(), TP_ROLE.load(Relaxed)) {
-        FALLBACK.store(why, Relaxed);
-        crate::boot_report::notice(&line);
+        if claim_fallback(&FALLBACK, why) { crate::boot_report::notice(&line); }
     }
 }
 
@@ -373,8 +376,22 @@ mod tests {
         assert!(line.starts_with("--kv-pool lazy asked on a TP rank: served with the standard per-lane KV allocation"), "{line}");
         let (why, line) = fallback_line(Some(Mode::Full), 0, false).unwrap();
         assert_eq!(why, 2);
-        assert!(line.contains("not served by the EXL3 position planes"), "{line}");
+        assert!(line.contains("does not support pool-backed position planes"), "{line}");
     }
+    #[test]
+    fn fallback_notice_is_emitted_once() {
+        assert_eq!(fallback_line(Some(Mode::Full), 1, false), None);
+        assert_eq!(fallback_line(Some(Mode::Lazy), 2, false), None);
+        for mode in [Mode::Full, Mode::Lazy] {
+            assert_eq!(fallback_line(Some(mode), 0, true).unwrap().0, 1);
+        }
+        let why = 1;
+        let emitted = AtomicU64::new(0);
+        assert!(claim_fallback(&emitted, why));
+        assert!(!claim_fallback(&emitted, why));
+        assert_eq!(emitted.load(Relaxed), why);
+    }
+
     /// The startup checks no longer refuse --kv-pool with a TP role (AGENTS 1b-bis(8)); the fallback is decided where
     /// the role is known (builder / TP load) and said when the API binds.
     #[test]
@@ -382,7 +399,10 @@ mod tests {
         let sse = include_str!("server/sse.rs");
         assert!(!sse.contains("tp_topology"), "the startup refusal is gone");
         let srv = include_str!("server/mod.rs");
-        assert!(srv.contains("crate::kv_vmm::bind_notice()"), "http_listen says why an asked-for pool is not running");
+        assert_eq!(srv.matches("crate::kv_vmm::bind_notice()").count(), 1, "http_listen owns the fallback notice");
+        let inkling = include_str!("inkling2/serve/mod.rs");
+        assert!(inkling.contains("crate::server::http_listen(port)"));
+        assert!(!inkling.contains("kv_vmm::bind_notice()"), "Inkling uses the shared bind notice");
         let load = include_str!("exl3_forward/load.rs");
         assert!(load.contains("crate::kv_vmm::note_tp_role()"), "a TP load turns the pool off before any plane exists");
         let b = include_str!("exl3_serve/builder.rs");

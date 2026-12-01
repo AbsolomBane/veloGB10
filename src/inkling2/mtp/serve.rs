@@ -88,7 +88,7 @@ enum SpecBackend {
 
 /// Most verify rows per lane (`GpuModel::verify_lanes`: <= `g.max_verify_rows()` total, <= 16 per lane; every row
 /// bit-identical to its 1-row decode).
-const LANE_ROWS: usize = 16;
+pub(in crate::inkling2) const LANE_ROWS: usize = 16;
 
 /// Whether an iteration speculates, per number of active lanes: the realised throughput (tokens emitted by all lanes
 /// per ms of the iteration) of speculative vs plain iterations, each a ratio of decayed sums (tokens / ms, so a noisy
@@ -212,9 +212,11 @@ impl SpecState {
     /// the same verify entry. Emits the tokens and finishes requests.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn step(&mut self, g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], act: &mut [Option<Active>], rows: &[usize], v: usize, eos: &[u32],
-                       copy_rec: Option<&mut crate::copy_record::CopyRecord>)
+                       copy_rec: Option<&mut crate::copy_record::CopyRecord>, allow_spec: bool)
                 -> anyhow::Result<()> {
-        let spec = self.o.force || self.ctl.decide(rows.len());
+        // KV pool: the worker maps LANE_ROWS rows ahead of every lane before a speculative round; when it cannot,
+        // this round is a plain step (one row per lane) so no verify writes past a mapped row.
+        let spec = allow_spec && (self.o.force || self.ctl.decide(rows.len()));
         let t0 = std::time::Instant::now();
         let tokens = match &mut self.be {
             SpecBackend::Bundled(sp) => round(g, ws, lanes, sp, &mut self.pol, &mut self.hw, act, rows, &self.o, spec, v, eos, copy_rec)?,
