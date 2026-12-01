@@ -545,20 +545,14 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
             if let Some(rec) = copy_rec.as_mut() { rec.add_prompt(&req.prompt); }
             act[li] = Some(Active { req, gen: 0, next: 0, step: 1, pf, copy_span: cs, gen_toks: Vec::new() });
         }
-        // KV pool: every decoding lane needs its next row mapped (else it ends with finish=length); a speculative
-        // round needs LANE_ROWS rows ahead of every decoding lane, or it runs as a plain step.
-        let mut allow_spec = true;
+        // KV pool: every decoding lane needs its next row mapped before any forward (piggyback included),
+        // else it ends with finish=length.
         if let Some(kv) = lazy.as_mut() {
             let mut busy: Vec<bool> = act.iter().map(Option::is_some).collect();
             for i in 0..n {
                 if !act[i].as_ref().is_some_and(|a| a.pf == a.req.prompt.len()) { continue; }
                 let next = lanes[i].pos + 1;
-                if pool_try!(ensure_with_eviction(kv, i, next, &busy, &mut cache, &mut spare)) {
-                    if spec.is_some() {
-                        let ahead = (lanes[i].pos + crate::inkling2::mtp::serve::LANE_ROWS).min(lanes[i].max_ctx);
-                        if !pool_try!(ensure_with_eviction(kv, i, ahead, &busy, &mut cache, &mut spare)) { allow_spec = false; }
-                    }
-                } else {
+                if !pool_try!(ensure_with_eviction(kv, i, next, &busy, &mut cache, &mut spare)) {
                     busy[i] = false;
                     kv_vmm::LENGTH_ENDS.fetch_add(1, Ordering::Relaxed);
                     let a = act[i].take().unwrap();
@@ -771,7 +765,18 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
         let rows: Vec<usize> = (0..n).filter(|&i| act[i].as_ref().is_some_and(|a| a.pf == a.req.prompt.len())).collect();
         if rows.is_empty() { continue; }
         if let Some(s) = spec.as_mut() {
-            // speculative round (or a plain step through the same verify entry, when the controller says so)
+            // speculative round (or a plain step through the same verify entry, when the controller says so).
+            // KV pool: a round (neural or copy drafts) writes up to LANE_ROWS rows per lane: map them for the final
+            // decode set, which includes a lane whose prefill finished in this iteration. If any lane cannot grow,
+            // the round is single-row (allow_spec = false also disables copy drafts).
+            let mut allow_spec = true;
+            if let Some(kv) = lazy.as_mut() {
+                let busy: Vec<bool> = act.iter().map(Option::is_some).collect();
+                for &i in &rows {
+                    let ahead = (lanes[i].pos + crate::inkling2::mtp::serve::LANE_ROWS).min(lanes[i].max_ctx);
+                    if !pool_try!(ensure_with_eviction(kv, i, ahead, &busy, &mut cache, &mut spare)) { allow_spec = false; }
+                }
+            }
             if let Err(e) = s.step(&g, &mut ws, &mut lanes, &mut act, &rows, v, &eos, copy_rec.as_mut(), allow_spec) {
                 tp_fatal(&g, &e);
                 let msg = format!("{e:#}");

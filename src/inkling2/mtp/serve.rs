@@ -219,12 +219,14 @@ impl SpecState {
         let spec = allow_spec && (self.o.force || self.ctl.decide(rows.len()));
         let t0 = std::time::Instant::now();
         let tokens = match &mut self.be {
-            SpecBackend::Bundled(sp) => round(g, ws, lanes, sp, &mut self.pol, &mut self.hw, act, rows, &self.o, spec, v, eos, copy_rec)?,
+            SpecBackend::Bundled(sp) => round(g, ws, lanes, sp, &mut self.pol, &mut self.hw, act, rows, &self.o, spec, v, eos,
+                                              if allow_spec { copy_rec } else { None }, allow_spec)?,
             SpecBackend::DFlash2 { dev, w, lanes: df_lanes } => {
                 round_df2(g, ws, lanes, dev, w, df_lanes, &mut self.pol, act, rows, &self.o, spec, v, eos)?
             }
             SpecBackend::Dwarp { dev, batch, w, lanes: dw_lanes } => {
-                round_dwarp(g, ws, lanes, dev, batch, w, dw_lanes, &mut self.pol, &mut self.hw, act, rows, &self.o, spec, v, eos, copy_rec)?
+                round_dwarp(g, ws, lanes, dev, batch, w, dw_lanes, &mut self.pol, &mut self.hw, act, rows, &self.o, spec, v, eos,
+                            if allow_spec { copy_rec } else { None }, allow_spec)?
             }
         };
         self.ctl.learn(rows.len(), spec, tokens, t0.elapsed().as_secs_f64() * 1e3);
@@ -405,7 +407,7 @@ pub(crate) fn accept_sparse_trunc(
 
 #[allow(clippy::too_many_arguments)]
 fn round(g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], sp: &mut Spec, pol: &mut [Policy], hw: &mut HwCost, act: &mut [Option<Active>], rows: &[usize],
-         o: &SpecOpts, spec: bool, v: usize, eos: &[u32], mut copy_rec: Option<&mut crate::copy_record::CopyRecord>) -> anyhow::Result<usize> {
+         o: &SpecOpts, spec: bool, v: usize, eos: &[u32], mut copy_rec: Option<&mut crate::copy_record::CopyRecord>, multi_row: bool) -> anyhow::Result<usize> {
     let t0 = std::time::Instant::now();
     let max_rows = g.max_verify_rows();
     let per_lane_cap = (max_rows / rows.len()).min(LANE_ROWS).saturating_sub(1);
@@ -420,7 +422,7 @@ fn round(g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], sp: &mut Spec, pol: &m
     for (k, &i) in rows.iter().enumerate() {
         let a = act[i].as_mut().unwrap();
         let room = lanes[i].max_ctx.saturating_sub(lanes[i].pos + 1).min(a.req.max_new.saturating_sub(a.gen + 1));
-        let cs_cap = per_lane_cap.min(room);
+        let cs_cap = if multi_row { per_lane_cap.min(room) } else { 0 }; // KV pool fallback: one row
         if cs_cap >= 1 {
             if let Some(prop) = a.copy_span.as_mut().and_then(|cs| cs.propose_with(cs_cap, copy_rec.as_deref_mut())) {
                 if !prop.tokens.is_empty() {
@@ -802,6 +804,7 @@ fn round_dwarp(
     dw_w: &mut [super::dwarp::DwarpWork], dw_lanes: &mut [super::dwarp::DwarpLane],
     pol: &mut [Policy], hw: &mut HwCost, act: &mut [Option<Active>], rows: &[usize],
     o: &SpecOpts, spec: bool, v: usize, eos: &[u32], mut copy_rec: Option<&mut crate::copy_record::CopyRecord>,
+    multi_row: bool,
 ) -> anyhow::Result<usize> {
     let t0 = std::time::Instant::now();
     let max_rows = g.max_verify_rows();
@@ -820,7 +823,7 @@ fn round_dwarp(
     for (k, &i) in rows.iter().enumerate() {
         let a = act[i].as_mut().unwrap();
         let room = lanes[i].max_ctx.saturating_sub(lanes[i].pos + 1).min(a.req.max_new.saturating_sub(a.gen + 1));
-        let cs_cap = per_lane_cap.min(room);
+        let cs_cap = if multi_row { per_lane_cap.min(room) } else { 0 }; // KV pool fallback: one row
         if cs_cap >= 1 {
             if let Some(prop) = a.copy_span.as_mut().and_then(|cs| cs.propose_with(cs_cap, copy_rec.as_deref_mut())) {
                 if !prop.tokens.is_empty() {
