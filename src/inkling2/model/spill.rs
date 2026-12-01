@@ -480,7 +480,7 @@ mod tests {
             assert_eq!(scan.adopted.len(), 1);
             assert_eq!(scan.adopted[0].conv, 44);
             assert!(foreign_file.exists());
-            let inkling_file = dir.join("ink2conv000000000000002c_rank0.ksp");
+            let inkling_file = dir.join("conv000000000000002c_rank0.iksp");
             assert_eq!(exl3.boot_sweep_all(0).swept, 1);
             assert!(inkling_file.exists());
             let (depth, payload) = store.get_expected(44, 0, c.file_size(3, 1)? as u64)?;

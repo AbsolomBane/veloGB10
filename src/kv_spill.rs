@@ -531,7 +531,7 @@ impl Policy {
 #[derive(Clone)]
 pub struct Store {
     dir: PathBuf,
-    prefix: &'static str,
+    extension: &'static str,
     tx: Option<Sender<Job>>,
     pub written: Arc<AtomicU64>,
     pub failed: Arc<AtomicU64>,
@@ -585,13 +585,12 @@ enum Owner {
     Foreign,
 }
 
-/// Classify one directory name against the `conv<16hex>_rank<N>.ksp` (+ writer temp `.ksp.part`) scheme.
-fn owner_of(name: &str, prefix: &str, rank: usize) -> Owner {
-    let (stem, is_part) = match name.strip_suffix(".ksp.part") {
-        Some(s) => (s, true),
-        None => match name.strip_suffix(".ksp") { Some(s) => (s, false), None => return Owner::Foreign },
-    };
-    let core = match stem.strip_prefix(prefix) { Some(c) => c, None => return Owner::Foreign };
+/// Scope both finished files and writer temporaries to the Store's family extension.
+fn owner_of(name: &str, extension: &str, rank: usize) -> Owner {
+    let (stem, is_part) = name.strip_suffix(".part").map_or((name, false), |stem| (stem, true));
+    let Some((stem, ext)) = stem.rsplit_once('.') else { return Owner::Foreign; };
+    if ext != extension { return Owner::Foreign; }
+    let core = match stem.strip_prefix("conv") { Some(c) => c, None => return Owner::Foreign };
     let (hex, rk) = match core.rsplit_once("_rank") { Some(x) => x, None => return Owner::Foreign };
     if rk != rank.to_string() {
         return Owner::Foreign; // another rank's (or an unparseable/padded rank): its owner sweeps it, not us
@@ -715,19 +714,19 @@ impl Store {
     /// max(cap/4, 4 GiB), so a capture storm DROPS snapshots (counted on /metrics) instead of
     /// piling their GiB-scale payloads into host RAM behind the NVMe writer.
     pub fn spawn_with(dir: PathBuf, max_pending: u64) -> io::Result<Store> {
-        Self::spawn_with_prefix(dir, max_pending, "conv")
+        Self::spawn_with_extension(dir, max_pending, "ksp")
     }
 
     /// Enforce disjoint ownership in the same directory, including writer temporaries.
     pub(crate) fn spawn_inkling2(dir: PathBuf, max_pending: u64) -> io::Result<Store> {
-        Self::spawn_with_prefix(dir, max_pending, "ink2conv")
+        Self::spawn_with_extension(dir, max_pending, "iksp")
     }
 
     fn file_path(&self, conv: u64, rank: usize) -> PathBuf {
-        self.dir.join(format!("{}{conv:016x}_rank{rank}.ksp", self.prefix))
+        self.dir.join(format!("conv{conv:016x}_rank{rank}.{}", self.extension))
     }
 
-    fn spawn_with_prefix(dir: PathBuf, max_pending: u64, prefix: &'static str) -> io::Result<Store> {
+    fn spawn_with_extension(dir: PathBuf, max_pending: u64, extension: &'static str) -> io::Result<Store> {
         std::fs::create_dir_all(&dir)?;
         let pending = Arc::new(AtomicU64::new(0));
         let (tx, rx) = mpsc::channel::<Job>();
@@ -750,7 +749,7 @@ impl Store {
                             if dm > 0 {
                                 thread::sleep(Duration::from_millis(dm)); // test hook: writer lag
                             }
-                            let tmp = path.with_extension("ksp.part");
+                            let tmp = path.with_extension(format!("{extension}.part"));
                             let ok = std::fs::File::create(&tmp).and_then(|mut f| {
                                 f.write_all(&data)?;
                                 f.sync_all()
@@ -785,7 +784,7 @@ impl Store {
                     }
                 }
             })?;
-        Ok(Store { dir, prefix, tx: Some(tx), written, failed, durable, pending, max_pending, pending_ops: waiting, write_delay_ms })
+        Ok(Store { dir, extension, tx: Some(tx), written, failed, durable, pending, max_pending, pending_ops: waiting, write_delay_ms })
     }
 
     /// Enqueue the write of one snapshot: `tokens` + `payload` (bit-exact engine bytes).
@@ -880,7 +879,7 @@ impl Store {
         }
         files.sort_by(|a, b| a.0.cmp(&b.0)); // no FS order reaches the (replicated) outcome
         for (name, path, len) in files {
-            let sweep = match owner_of(&name, self.prefix, rank) {
+            let sweep = match owner_of(&name, self.extension, rank) {
                 Owner::Foreign => false,
                 Owner::Sweep => true,
                 Owner::Ours(conv) => match validate(&path, len) {
@@ -931,7 +930,7 @@ impl Store {
             if let Ok(md) = e.metadata() {
                 if !md.is_file() { continue; }
                 let name = e.file_name().to_string_lossy().into_owned();
-                if matches!(owner_of(&name, self.prefix, rank), Owner::Ours(_) | Owner::Sweep)
+                if matches!(owner_of(&name, self.extension, rank), Owner::Ours(_) | Owner::Sweep)
                     && std::fs::remove_file(e.path()).is_ok()
                 {
                     rep.swept += 1;
@@ -950,7 +949,7 @@ impl Store {
     /// at most one capture in flight at a time by construction (admission is serial).
     pub fn put_sync(&self, conv: u64, rank: usize, data: &[u8]) -> io::Result<u64> {
         let path = self.file_path(conv, rank);
-        let tmp = path.with_extension("ksp.part");
+        let tmp = path.with_extension(format!("{}.part", self.extension));
         {
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(data)?;
@@ -1141,7 +1140,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = path_for(&dir, 7, 0);
         std::fs::write(&p, b"garbage not a spill file").unwrap();
-        let st = Store { dir: dir.clone(), tx: None, written: Arc::new(AtomicU64::new(0)),
+        let st = Store { dir: dir.clone(), extension: "ksp", tx: None, written: Arc::new(AtomicU64::new(0)),
                          failed: Arc::new(AtomicU64::new(0)), durable: Arc::new(AtomicU64::new(0)),
                          pending: Arc::new(AtomicU64::new(0)), max_pending: u64::MAX,
                          pending_ops: Arc::new((Mutex::new(HashMap::new()), Condvar::new())),
@@ -1467,7 +1466,7 @@ mod tests {
         let scan = st.boot_scan(0, 1 << 20, 0);
         let rep = st.boot_finish(&mut Policy::new(1 << 20), 0, scan);
         assert_eq!((rep.adopted, rep.adopted_bytes, rep.swept, rep.evicted), (0, 0, 0, 0));
-        let ghost = Store { dir: PathBuf::from("/gb10-definitely-not-here/gc0"), tx: None,
+        let ghost = Store { dir: PathBuf::from("/gb10-definitely-not-here/gc0"), extension: "ksp", tx: None,
             written: Arc::new(AtomicU64::new(0)), failed: Arc::new(AtomicU64::new(0)), durable: Arc::new(AtomicU64::new(0)),
             pending: Arc::new(AtomicU64::new(0)), max_pending: u64::MAX,
             pending_ops: Arc::new((Mutex::new(HashMap::new()), Condvar::new())),
