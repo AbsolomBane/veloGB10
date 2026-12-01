@@ -306,6 +306,8 @@ impl SpillState {
         let Ok(total) = self.codec.file_size(depth, entry.img.len()) else { return Ok(()); };
         let bytes = total as u64;
         if self.store.is_pending(key)
+            || (self.policy.snapshot_bytes(key) == Some(bytes)
+                && self.store.has_durable_file(key, 0, bytes, depth as u64))
             || !self.policy.restore_wins(bytes, depth as u64, RESTORE_BPS, PREFILL_TPS)
             || !self.policy.would_admit(key, bytes, depth as u64)
         {
@@ -400,7 +402,6 @@ impl SpillState {
         }
         synchronize(g)?;
         *spare = Some((target, draft));
-        self.remove(saved.key);
         crate::metrics::kv_spill_hit(saved.depth as u64);
         crate::rprintln!("Inkling KV spill: restore key={:016x} lane={} depth={} bytes={} stall_ms={:.1}",
             saved.key, lane.id, saved.depth, HEADER_LEN + saved.payload.len() as u64,

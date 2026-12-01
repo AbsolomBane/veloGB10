@@ -835,6 +835,16 @@ impl Store {
         self.pending_ops.0.lock().unwrap_or_else(|e| e.into_inner()).get(&conv).copied().unwrap_or(0) > 0
     }
 
+    /// The indexed key has a finished file of the expected size and depth. The full checksum is
+    /// verified on restore; this inexpensive probe avoids doing another D2H for a retained record.
+    pub(crate) fn has_durable_file(&self, conv: u64, rank: usize, bytes: u64, tokens: u64) -> bool {
+        if self.is_pending(conv) { return false; }
+        let Ok(mut file) = std::fs::File::open(self.file_path(conv, rank)) else { return false; };
+        let Ok(metadata) = file.metadata() else { return false; };
+        metadata.is_file() && metadata.len() == bytes
+            && read_envelope(&mut file, bytes).is_ok_and(|header| header.tokens == tokens)
+    }
+
     /// SPILLDUR: join a still-queued capture of `conv`: block (condvar — never a poll loop) until its writer job
     /// completes, up to `budget_secs`. True = durable now (it landed, or there was nothing pending — in both cases
     /// a `get` may be attempted); false = budget spent while still queued (proceed with the miss: waiting further
