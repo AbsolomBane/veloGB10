@@ -37,7 +37,7 @@ pub(crate) fn moe_experts_decode(l: &Launcher, sc: &mut Scratch, fx: &FxMoe, h: 
               (&fx.gu_w, &fx.gu_s, &fx.gs, &sc.x, 0i64, &mut sc.ygu, &sc.idxmap, &sc.esel,
                m as i32, h as i32, (2 * mi) as i32, mi as i32))?;
     xqlaunch!(l, "xq_moe_gate_mul", (((emax as usize * m * mi) as u32) / 256 + 1, 1, 1), (256, 1, 1), 0,
-              (&mut sc.din, &sc.ygu, (m * mi) as i64, &sc.esel))?;
+              (&mut sc.din, &sc.ygu, mi as i64, &sc.esel, m as i32))?;
     xflaunch!(l, f, ((h / 64) as u32, emax as u32, 1), (128, 1, 1), 0,
               (&fx.dn_w, &fx.dn_s, &fx.gs, &sc.din, (m * mi) as i64, &mut sc.yd, &sc.idxmap, &sc.esel,
                m as i32, mi as i32, h as i32, h as i32))
@@ -156,7 +156,7 @@ pub(crate) fn moe_experts_prefill(l: &Launcher, psc: &mut PrefillScratch, fx: &F
                    &psc.offs_row, &psc.cnt, kn(h, 2 * mi), (mi | (gmt << 16)) as i32))?;
     }
     xqlaunch!(l, "xq_moe_gate_mul", (((r * mi) as u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
-              (&mut psc.din, &psc.ygu, mi as i64, &psc.moerows))?;
+              (&mut psc.din, &psc.ygu, mi as i64, &psc.moerows, 1i32))?;
     for &(gmt, tp, np, cap) in groups {
         let (f, _) = nv4_tiles_fn(gmt);
         let f = nv4_tc_fn(gmt).unwrap_or(f);

@@ -623,7 +623,7 @@
 
 	ld.param.u64 	%rd1, [kernel_build_id_param_0];
 	cvta.to.global.u64 	%rd2, %rd1;
-	mov.b64 	%rd3, 4938185659791103954;
+	mov.b64 	%rd3, 6684781213913825726;
 	st.global.u64 	[%rd2], %rd3;
 	ret;
 
@@ -134754,20 +134754,22 @@ $L__BB52_94:
 	.param .u64 .ptr .align 1 xq_moe_gate_mul_param_0,
 	.param .u64 .ptr .align 1 xq_moe_gate_mul_param_1,
 	.param .u64 xq_moe_gate_mul_param_2,
-	.param .u64 .ptr .align 1 xq_moe_gate_mul_param_3
+	.param .u64 .ptr .align 1 xq_moe_gate_mul_param_3,
+	.param .u32 xq_moe_gate_mul_param_4
 )
 {
 	.reg .pred 	%p<3>;
 	.reg .b16 	%rs<4>;
 	.reg .b32 	%r<8>;
 	.reg .b32 	%f<8>;
-	.reg .b64 	%rd<29>;
+	.reg .b64 	%rd<30>;
 
 	ld.param.u64 	%rd5, [xq_moe_gate_mul_param_0];
 	ld.param.u64 	%rd6, [xq_moe_gate_mul_param_1];
 	ld.param.u64 	%rd7, [xq_moe_gate_mul_param_2];
 	ld.param.u64 	%rd8, [xq_moe_gate_mul_param_3];
-	cvta.to.global.u64 	%rd9, %rd8;
+	ld.param.s32 	%rd9, [xq_moe_gate_mul_param_4];
+	cvta.to.global.u64 	%rd10, %rd8;
 	// begin inline asm
 	griddepcontrol.wait;
 	// end inline asm
@@ -134776,42 +134778,42 @@ $L__BB52_94:
 	// end inline asm
 	mov.u32 	%r1, %ctaid.x;
 	mov.u32 	%r2, %ntid.x;
-	mul.wide.u32 	%rd10, %r1, %r2;
+	mul.wide.u32 	%rd11, %r1, %r2;
 	mov.u32 	%r3, %tid.x;
-	cvt.u64.u32 	%rd11, %r3;
-	add.s64 	%rd1, %rd10, %rd11;
-	ld.global.nc.u32 	%r4, [%rd9];
-	cvt.s64.s32 	%rd12, %r4;
-	mul.lo.s64 	%rd13, %rd7, %rd12;
-	setp.ge.s64 	%p1, %rd1, %rd13;
+	cvt.u64.u32 	%rd12, %r3;
+	add.s64 	%rd1, %rd11, %rd12;
+	ld.global.nc.u32 	%r4, [%rd10];
+	cvt.s64.s32 	%rd13, %r4;
+	mul.lo.s64 	%rd14, %rd7, %rd9;
+	mul.lo.s64 	%rd15, %rd14, %rd13;
+	setp.ge.s64 	%p1, %rd1, %rd15;
 	@%p1 bra 	$L__BB53_5;
-	or.b64  	%rd14, %rd1, %rd7;
-	and.b64  	%rd15, %rd14, -4294967296;
-	setp.ne.s64 	%p2, %rd15, 0;
+	or.b64  	%rd16, %rd1, %rd7;
+	and.b64  	%rd17, %rd16, -4294967296;
+	setp.ne.s64 	%p2, %rd17, 0;
 	@%p2 bra 	$L__BB53_3;
 	cvt.u32.u64 	%r5, %rd7;
 	cvt.u32.u64 	%r6, %rd1;
 	div.u32 	%r7, %r6, %r5;
-	cvt.u64.u32 	%rd28, %r7;
+	cvt.u64.u32 	%rd29, %r7;
 	bra.uni 	$L__BB53_4;
 $L__BB53_3:
-	div.s64 	%rd28, %rd1, %rd7;
+	div.s64 	%rd29, %rd1, %rd7;
 $L__BB53_4:
-	mul.lo.s64 	%rd16, %rd28, %rd7;
-	sub.s64 	%rd17, %rd1, %rd16;
-	shl.b64 	%rd18, %rd16, 1;
-	add.s64 	%rd19, %rd18, %rd17;
-	cvta.to.global.u64 	%rd20, %rd6;
-	shl.b64 	%rd21, %rd19, 1;
-	add.s64 	%rd22, %rd20, %rd21;
-	ld.global.nc.u16 	%rs1, [%rd22];
+	mul.lo.s64 	%rd18, %rd29, %rd7;
+	sub.s64 	%rd19, %rd1, %rd18;
+	shl.b64 	%rd20, %rd7, 1;
+	mad.lo.s64 	%rd21, %rd20, %rd29, %rd19;
+	cvta.to.global.u64 	%rd22, %rd6;
+	shl.b64 	%rd23, %rd21, 1;
+	add.s64 	%rd24, %rd22, %rd23;
+	ld.global.nc.u16 	%rs1, [%rd24];
 	// begin inline asm
 	{  cvt.f32.f16 %f1, %rs1;}
 
 	// end inline asm
-	shl.b64 	%rd23, %rd7, 1;
-	add.s64 	%rd24, %rd22, %rd23;
-	ld.global.nc.u16 	%rs2, [%rd24];
+	add.s64 	%rd25, %rd24, %rd20;
+	ld.global.nc.u16 	%rs2, [%rd25];
 	// begin inline asm
 	{  cvt.f32.f16 %f2, %rs2;}
 
@@ -134825,10 +134827,10 @@ $L__BB53_4:
 	{  cvt.rn.f16.f32 %rs3, %f3;}
 
 	// end inline asm
-	cvta.to.global.u64 	%rd25, %rd5;
-	shl.b64 	%rd26, %rd1, 1;
-	add.s64 	%rd27, %rd25, %rd26;
-	st.global.u16 	[%rd27], %rs3;
+	cvta.to.global.u64 	%rd26, %rd5;
+	shl.b64 	%rd27, %rd1, 1;
+	add.s64 	%rd28, %rd26, %rd27;
+	st.global.u16 	[%rd28], %rs3;
 $L__BB53_5:
 	ret;
 

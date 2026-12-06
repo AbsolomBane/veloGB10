@@ -244,7 +244,7 @@ pub(super) fn probe_moe_pf(dev: &std::sync::Arc<CudaDevice>, bits: usize) -> Res
         macro_rules! glue_gu { () => { unsafe {
             f("xq_had_svh_rows")?.launch(lc((r * 10) as u32, 1, 32, 0),
                 (&d_ygu_raw, &d_svh_gu, &d_ident, &d_row_eidx, &mut d_ygu, r as i32, (2 * mi) as i32))?;
-            f("xq_moe_gate_mul")?.launch(lc(((r * mi) as u32 + 255) / 256, 1, 256, 0), (&mut d_din, &d_ygu, mi as i64, &d_moerows))?;
+            f("xq_moe_gate_mul")?.launch(lc(((r * mi) as u32 + 255) / 256, 1, 256, 0), (&mut d_din, &d_ygu, mi as i64, &d_moerows, 1i32))?;
             f("xq_had_suh_rows")?.launch(lc((r * (mi / 128)) as u32, 1, 32, 0),
                 (&d_din, &d_suh_d, &d_ident, &d_dident, &d_row_eidx, &mut d_xhd, r as i32, mi as i32))?;
         } } }

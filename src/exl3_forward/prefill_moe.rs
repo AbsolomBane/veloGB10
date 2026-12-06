@@ -328,7 +328,7 @@ velogb10_exl3_frac_pf_wide_rows_total{{k2=\"{}\"}} counts the expert rows", exl3
                 xqlaunch!(l, "xq_had_svh_rows", ((r * ((mi * 2) / 128)) as u32, 1, 1), (32, 1, 1), 0,
                          (&psc.ygu_raw, &moe.svh_gu, &psc.pf_ident, &psc.row_eidx, &mut psc.ygu, r as i32, (mi * 2) as i32))?;
                 xqlaunch!(l, "xq_moe_gate_mul", (((r * mi) as u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
-                         (&mut psc.din, &psc.ygu, mi as i64, &psc.moerows))?;
+                         (&mut psc.din, &psc.ygu, mi as i64, &psc.moerows, 1i32))?;
                 xqlaunch!(l, "xq_had_suh_rows", ((r * (mi / 128)) as u32, 1, 1), (32, 1, 1), 0,
                          (&psc.din, &moe.suh_d, &psc.pf_ident, &psc.pf_dident, &psc.row_eidx, &mut psc.xhd, r as i32, mi as i32))?;
             }
@@ -509,7 +509,7 @@ lists (the device-routed path serves 3-, 4- and 5-bit)", moe.bits);
         let ident: Vec<i32> = (0..r as i32).collect();
         let d_ident = self.dev.htod_sync_copy(&ident)?;
         xqlaunch!(l, "xq_moe_gate_mul", (((r * mi) as u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
-                 (&mut psc.din, &psc.ygu, mi as i64, &psc.moerows))?;
+                 (&mut psc.din, &psc.ygu, mi as i64, &psc.moerows, 1i32))?;
         xqlaunch!(l, "xq_had_suh_rows", ((r * (mi / 128)) as u32, 1, 1), (32, 1, 1), 0,
                  (&psc.din, &moe.suh_d, &psc.idxmap, &d_ident, &psc.row_eidx, &mut psc.xhd, r as i32, mi as i32))?;
         {

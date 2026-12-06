@@ -193,7 +193,7 @@ pub(super) fn probe_moe_epi(dev: &std::sync::Arc<CudaDevice>, bits: usize) -> Re
                 (&d_gu, &d_ogu, &xh_e, &mut ygu_raw, m as i32, h as i32, (2 * mi) as i32, bits as i32, &d_es))?;
             f_svh.clone().launch(lc((emax * m * (2 * mi / 128)) as u32, 32, 0),
                 (&ygu_raw, &d_svh_gu, &d_ix, &mut ygu, m as i32, (2 * mi) as i32, &d_es))?;
-            f_gm.clone().launch(lc(((emax * m * mi) / 256 + 1) as u32, 256, 0), (&mut din, &ygu, (m * mi) as i64, &d_es))?;
+            f_gm.clone().launch(lc(((emax * m * mi) / 256 + 1) as u32, 256, 0), (&mut din, &ygu, mi as i64, &d_es, m as i32))?;
             f_suh.clone().launch(lc((emax * m * (mi / 128)) as u32, 32, 0),
                 (&din, &d_suh_d, &d_ix, &mut xhd0, m as i32, mi as i32, &d_es, 1i32))?;
             f_gemm.clone().launch(lc((emax * (h / 128)) as u32, 256, a1(m, mi)),
@@ -590,7 +590,7 @@ pub(super) fn probe_moe_epi_bwd(dev: &std::sync::Arc<CudaDevice>, bits: usize) -
                 (&d_gu, &d_ogu, &xh_e, &mut ygu_raw, m as i32, h as i32, (2 * mi) as i32, bits as i32, &d_es))?;
             f_svh.clone().launch(lc((emax * m * (2 * mi / 128)) as u32, 32, 0),
                 (&ygu_raw, &d_svh_gu, &d_ix, &mut ygu, m as i32, (2 * mi) as i32, &d_es))?;
-            f_gm.clone().launch(lc(((emax * m * mi) / 256 + 1) as u32, 256, 0), (&mut din, &ygu, (m * mi) as i64, &d_es))?;
+            f_gm.clone().launch(lc(((emax * m * mi) / 256 + 1) as u32, 256, 0), (&mut din, &ygu, mi as i64, &d_es, m as i32))?;
             f_suh.clone().launch(lc((emax * m * (mi / 128)) as u32, 32, 0),
                 (&din, &d_suh_d, &d_ix, &mut xhd0, m as i32, mi as i32, &d_es, 1i32))?;
             f_xh.clone().launch(lc((emax * (h / 128)) as u32, 256, a1(m, mi)),
