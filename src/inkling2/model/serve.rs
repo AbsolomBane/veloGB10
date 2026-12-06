@@ -37,8 +37,14 @@ pub(crate) struct Req {
     pub(crate) max_new: usize,
     pub(crate) temperature: f32,
     pub(crate) top_p: f32,
+    pub(crate) min_p: f32,
     pub(crate) top_k: usize,
+    pub(crate) repetition_penalty: f32,
+    pub(crate) frequency_penalty: f32,
+    pub(crate) presence_penalty: f32,
     pub(crate) seed: u64,
+    pub(crate) think_budget: Option<crate::think_budget::ThinkBudget>,
+    pub(crate) schema: Option<Arc<crate::json_schema::SchemaMask>>,
     pub(crate) arrived: std::time::Instant,
     pub(crate) vision: Option<Arc<VisionReq>>,
     pub(crate) cancel: Arc<AtomicBool>,
@@ -46,7 +52,62 @@ pub(crate) struct Req {
     pub(crate) out: Sender<Ev>,
 }
 
-pub struct GpuForward { tx: Mutex<Sender<Req>>, eos: Vec<u32>, vision: bool, name: &'static str }
+#[inline]
+pub(crate) fn has_penalties(r: &Req) -> bool {
+    crate::sampler::penalties_active(r.repetition_penalty, r.frequency_penalty, r.presence_penalty)
+}
+
+/// Apply sparse OpenAI repetition/frequency/presence penalties across verify segments `[rows]` in lockstep.
+/// Zero cost when no lane has non-default penalties.
+pub(crate) fn apply_verify_penalties(
+    g: &GpuModel,
+    ws: &Work,
+    rows: &[usize],
+    act: &[Option<Active>],
+    toks_l: &[Vec<u32>],
+) -> Result<()> {
+    if rows.iter().any(|&i| has_penalties(&act[i].as_ref().unwrap().req)) {
+        let segs: Vec<(&[u32], &[u32], f32, f32, f32)> = rows
+            .iter()
+            .enumerate()
+            .map(|(k, &i)| {
+                let a = act[i].as_ref().unwrap();
+                (
+                    a.gen_toks.as_slice(),
+                    toks_l[k].as_slice(),
+                    a.req.repetition_penalty,
+                    a.req.frequency_penalty,
+                    a.req.presence_penalty,
+                )
+            })
+            .collect();
+        if let Some(sp) = crate::sampler::build_sparse_penalties(&segs) {
+            g.apply_penalties_sparse(ws, &sp)?;
+        }
+    }
+    if rows.iter().any(|&i| act[i].as_ref().unwrap().schema.as_ref().is_some_and(|s| s.is_armed())) {
+        let mut row_masks: Vec<Option<Arc<Vec<u32>>>> = Vec::new();
+        for (k, &i) in rows.iter().enumerate() {
+            let b = act[i].as_ref().unwrap().schema.as_ref().and_then(|s| s.allowed_bitset());
+            for _ in 0..toks_l[k].len() {
+                row_masks.push(b.clone());
+            }
+        }
+        if let Some((words, flags, nw)) = crate::json_schema::pack_row_bitsets(&row_masks, g.cfg.vocab) {
+            g.apply_schema_mask(ws, row_masks.len(), &words, nw, &flags)?;
+        }
+    }
+    Ok(())
+}
+
+pub struct GpuForward { tx: Mutex<Sender<Req>>, eos: Vec<u32>, vision: bool, name: &'static str, alive: Arc<AtomicBool> }
+
+struct AliveGuard(Arc<AtomicBool>);
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
 
 /// One owner from the first KV pool reservation through worker shutdown. Field order keeps the lane views
 /// and graph state ahead of the pool, and the model's CUDA context alive through pool cleanup.
@@ -88,6 +149,8 @@ pub(crate) struct Active {
     pub(crate) pf: usize,
     pub(crate) copy_span: Option<CopySpan>,
     pub(crate) gen_toks: Vec<u32>,
+    pub(crate) think_budget: Option<crate::think_budget::ThinkBudget>,
+    pub(crate) schema: Option<crate::json_schema::SchemaTracker>,
 }
 
 pub(crate) fn mix(mut z: u64) -> u64 {
@@ -99,6 +162,11 @@ pub(crate) fn mix(mut z: u64) -> u64 {
 
 /// Exact top-k / nucleus sampling of one logits row on the CPU.
 pub(crate) fn cpu_sample(l: &[f32], t: f32, top_p: f32, top_k: usize, seed: u64) -> u32 {
+    cpu_sample_min_p(l, t, top_p, 0.0, top_k, seed)
+}
+
+/// Exact top-k / min-p / nucleus sampling of one logits row on the CPU.
+pub(crate) fn cpu_sample_min_p(l: &[f32], t: f32, top_p: f32, min_p: f32, top_k: usize, seed: u64) -> u32 {
     if t <= 0.0 {
         let mut b = 0;
         for i in 1..l.len() { if l[i] > l[b] { b = i; } }
@@ -106,14 +174,22 @@ pub(crate) fn cpu_sample(l: &[f32], t: f32, top_p: f32, top_k: usize, seed: u64)
     }
     let mut idx: Vec<usize> = (0..l.len()).collect();
     idx.sort_by(|&a, &b| l[b].partial_cmp(&l[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
-    let kmax = if top_k > 0 { top_k.min(idx.len()) } else { idx.len() };
+    let mut kmax = if top_k > 0 { top_k.min(idx.len()) } else { idx.len() };
     let mx = l[idx[0]] as f64;
     let p: Vec<f64> = idx[..kmax].iter().map(|&i| ((l[i] as f64 - mx) / t as f64).exp()).collect();
-    let tot: f64 = p.iter().sum();
+    if min_p > 0.0 && kmax > 1 {
+        let floor = min_p as f64;
+        let mut m = 1usize;
+        for (j, &x) in p.iter().enumerate().skip(1) {
+            if x >= floor { m = j + 1; } else { break; }
+        }
+        kmax = m;
+    }
+    let tot: f64 = p[..kmax].iter().sum();
     let mut keep = kmax;
     if top_p < 1.0 {
         let mut c = 0.0;
-        for (j, &x) in p.iter().enumerate() { c += x / tot; if c >= top_p as f64 { keep = j + 1; break; } }
+        for (j, &x) in p[..kmax].iter().enumerate() { c += x / tot; if c >= top_p as f64 { keep = j + 1; break; } }
     }
     let s: f64 = p[..keep].iter().sum();
     let u = ((mix(seed) >> 11) as f64 + 0.5) / (1u64 << 53) as f64 * s;
@@ -126,6 +202,11 @@ pub(crate) fn cpu_sample(l: &[f32], t: f32, top_p: f32, top_k: usize, seed: u64)
 /// and `policy::trunc_probs`). Returns `None` ONLY if `top_k > 128` or an ultra-flat distribution's `top_p`
 /// nucleus exceeds 128 tokens (caller then falls back cleanly to exact full-vocab host logits).
 pub(crate) fn trunc_support_from_topk128(row: &TopK128Row, t: f32, top_p: f32, top_k: usize) -> Option<Vec<(u32, f64)>> {
+    trunc_support_from_topk128_min_p(row, t, top_p, 0.0, top_k)
+}
+
+/// Exact truncated target support with `min_p` from a GPU `TopK128Row` (bit-exact to `cpu_sample_min_p` / `trunc_probs_min_p`).
+pub(crate) fn trunc_support_from_topk128_min_p(row: &TopK128Row, t: f32, top_p: f32, min_p: f32, top_k: usize) -> Option<Vec<(u32, f64)>> {
     if t <= 0.0 {
         let &( _, id ) = row.cands.first()?;
         return Some(vec![(id, 1.0)]);
@@ -133,7 +214,7 @@ pub(crate) fn trunc_support_from_topk128(row: &TopK128Row, t: f32, top_p: f32, t
     if top_k > 128 || row.cands.is_empty() || !row.global_max.is_finite() {
         return None;
     }
-    let kmax = if top_k > 0 { top_k.min(row.cands.len()) } else { row.cands.len() };
+    let mut kmax = if top_k > 0 { top_k.min(row.cands.len()) } else { row.cands.len() };
     let it = 1.0 / (t as f64);
     let mut p = Vec::with_capacity(kmax);
     let mut ksum = 0.0f64;
@@ -142,13 +223,26 @@ pub(crate) fn trunc_support_from_topk128(row: &TopK128Row, t: f32, top_p: f32, t
         ksum += w;
         p.push(w);
     }
-    let tot = if top_k > 0 { ksum } else { row.total_sumexp };
+    if min_p > 0.0 && kmax > 0 {
+        let floor = min_p as f64;
+        let mut m = 1usize;
+        for (j, &x) in p.iter().enumerate().skip(1) {
+            if x >= floor { m = j + 1; } else { break; }
+        }
+        // If even candidate #128 cleared min_p with top_k == 0, fall back to full vocab.
+        if m == kmax && top_k == 0 && row.cands.len() == 128 {
+            return None;
+        }
+        kmax = m;
+        ksum = p[..kmax].iter().sum();
+    }
+    let tot = if top_k > 0 || min_p > 0.0 { ksum } else { row.total_sumexp };
     if !(tot > 0.0) { return None; }
     let mut keep = kmax;
     if top_p < 1.0 {
         let mut c = 0.0f64;
         let mut hit = false;
-        for (j, &x) in p.iter().enumerate() {
+        for (j, &x) in p[..kmax].iter().enumerate() {
             c += x / tot;
             if c >= top_p as f64 {
                 keep = j + 1;
@@ -156,8 +250,8 @@ pub(crate) fn trunc_support_from_topk128(row: &TopK128Row, t: f32, top_p: f32, t
                 break;
             }
         }
-        // If top_k == 0 and even all 128 candidates didn't reach top_p (ultra-flat distribution), fall back!
-        if !hit && top_k == 0 && row.cands.len() == 128 {
+        // If top_k == 0 && min_p == 0 and even all 128 candidates didn't reach top_p (ultra-flat distribution), fall back!
+        if !hit && top_k == 0 && min_p <= 0.0 && row.cands.len() == 128 {
             return None;
         }
     }
@@ -169,10 +263,15 @@ pub(crate) fn trunc_support_from_topk128(row: &TopK128Row, t: f32, top_p: f32, t
 /// Exact top-k / nucleus draw from a GPU `TopK128Row` (100% bit-exact to `cpu_sample`).
 /// Returns `None` if full-vocab fallback is required.
 pub(crate) fn sample_from_topk128(row: &TopK128Row, t: f32, top_p: f32, top_k: usize, seed: u64) -> Option<u32> {
+    sample_from_topk128_min_p(row, t, top_p, 0.0, top_k, seed)
+}
+
+/// Exact top-k / min-p / nucleus draw from a GPU `TopK128Row` (100% bit-exact to `cpu_sample_min_p`).
+pub(crate) fn sample_from_topk128_min_p(row: &TopK128Row, t: f32, top_p: f32, min_p: f32, top_k: usize, seed: u64) -> Option<u32> {
     if t <= 0.0 {
         return row.cands.first().map(|&(_, id)| id);
     }
-    let supp = trunc_support_from_topk128(row, t, top_p, top_k)?;
+    let supp = trunc_support_from_topk128_min_p(row, t, top_p, min_p, top_k)?;
     let u = ((mix(seed) >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
     let mut c = 0.0f64;
     for &(id, pr) in &supp {
@@ -326,8 +425,13 @@ impl GpuForward {
             pool.seal();
             (pool.mode(), pool.pool_bytes(), pool.mapped_bytes(), pool.reserved_bytes())
         });
-        std::thread::Builder::new().name("inkling2-gpu".into())
-            .spawn(move || worker(state, rx, eos2, prefix_on, copy_span_on, copy_rec, layout, first_spare))?;
+        crate::uma_mem::trim(&dev);
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_t = alive.clone();
+        std::thread::Builder::new().name("inkling2-gpu".into()).spawn(move || {
+            let _alive_guard = AliveGuard(alive_t);
+            worker(state, rx, eos2, prefix_on, copy_span_on, copy_rec, layout, first_spare);
+        })?;
         if let Some((mode, physical, mapped, reserved)) = pool_stats {
             kv_vmm::POOL_BYTES.store(physical as u64, Ordering::Relaxed);
             kv_vmm::MAPPED_BYTES.store(mapped as u64, Ordering::Relaxed);
@@ -338,12 +442,13 @@ impl GpuForward {
                 "inkling2 KV pool {name}: {physical} physical bytes, {mapped} mapped bytes, {reserved} reserved address bytes"
             ));
         }
-        Ok(GpuForward { tx: Mutex::new(tx), eos, vision, name })
+        Ok(GpuForward { tx: Mutex::new(tx), eos, vision, name, alive })
     }
 }
 
 impl Forward for GpuForward {
     fn name(&self) -> &'static str { self.name }
+    fn alive(&self) -> bool { self.alive.load(Ordering::Relaxed) }
     fn vision(&self) -> bool { self.vision }
     fn generate(&self, job: &Job<'_>, emit: &mut dyn FnMut(u32) -> bool) -> Result<End> {
         let (otx, orx) = channel();
@@ -352,8 +457,9 @@ impl Forward for GpuForward {
             let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
             mix(t ^ (std::process::id() as u64) << 32)
         });
-        let req = Req { prompt: job.prompt.to_vec(), max_new: job.max_new, temperature: job.temperature, top_p: job.top_p, top_k: job.top_k,
-                        seed, arrived: std::time::Instant::now(), vision: job.vision.clone(), cancel: cancel.clone(),
+        let req = Req { prompt: job.prompt.to_vec(), max_new: job.max_new, temperature: job.temperature, top_p: job.top_p, min_p: job.min_p, top_k: job.top_k,
+                        repetition_penalty: job.repetition_penalty, frequency_penalty: job.frequency_penalty, presence_penalty: job.presence_penalty,
+                        seed, think_budget: job.think_budget.clone(), schema: job.schema.clone(), arrived: std::time::Instant::now(), vision: job.vision.clone(), cancel: cancel.clone(),
                         cached_tokens: job.cached_tokens.clone(), out: otx };
         self.tx.lock().map_err(|_| anyhow!("worker lock"))?.send(req).map_err(|_| anyhow!("the inkling2 GPU worker is gone"))?;
         let _ = &self.eos;
@@ -429,14 +535,25 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
     let mut blocked: Option<(Req, Instant)> = None;
     // Pin GPU worker to Cluster 0 Cortex-X925 (core 5): fast launch latency, off hot Cluster 1 & RDMA proxy cores.
     crate::net::pin_thread(5);
+    if g.tp.is_some() {
+        crate::kv_vmm::note_tp_role();
+    }
     if spec.is_some() { mt::set(&mt::SPEC_ON, 1); }
     let mut tcache = TowerCache::new(TOWER_CACHE_BYTES);
     let n = lanes.len();
     let mut act: Vec<Option<Active>> = (0..n).map(|_| None).collect();
     // prefix cache: the saved prompt end of each lane (valid while the lane has not started another prompt)
+    // plus a cross-lane PFXPOOL3 cost-weighted pool (archives evicted lane entries so any lane can resume them!)
     let mut cache: Vec<Option<Entry>> = (0..n).map(|_| None).collect();
     let mut spare: Vec<Option<Snapshot>> = (0..n).map(|_| None).collect();
     spare[0] = first_spare;
+    let mut pfx_pool: crate::prefix_pool::Pool<super::prefix::PoolEntry> =
+        crate::prefix_pool::Pool::new(if lazy.is_none() && spill.is_none() {
+            crate::prefix_pool::cap_bytes_from_opts(8)
+        } else {
+            0
+        });
+    let mut next_pool_id: u64 = 1;
     let mut last_use: Vec<u64> = vec![0; n];
     let mut tick = 0u64;
     // S5: each lane's image features for its prompt (lane-owned copies: the tower cache may evict while a long prompt
@@ -475,6 +592,19 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => { rx_closed = true; break; }
             }
         }
+        crate::thermal::pace();
+        if !pfx_pool.is_empty() {
+            let deficit = crate::prefix_pool::uma_pressure_deficit_live();
+            if deficit > 0 {
+                let ev = pfx_pool.evict_for_pressure(deficit);
+                if !ev.is_empty() {
+                    let ids: Vec<u64> = ev.iter().map(|e| e.buf.id).collect();
+                    drop(ev);
+                    let _ = g.mirror_pool_drop(&ids);
+                    crate::uma_mem::trim(&g.dev);
+                }
+            }
+        }
         let sched_pol = crate::kelly_sched::sched_policy();
         let chunk_mode = crate::kelly_sched::chunked_prefill_mode();
         let now = std::time::Instant::now();
@@ -506,12 +636,22 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
                 }
             };
             let free: Vec<usize> = (0..n).filter(|&i| act[i].is_none()).collect();
-            // a free lane whose saved prompt is a strict prefix of this one (longest), else the least recently used
+            // 1. Prefer a free lane whose saved prompt is a strict prefix of this one (longest; zero full-KV copy).
             let hit = free.iter().copied().filter_map(|i| {
                 cache[i].as_ref().filter(|e| lazy.as_ref().is_none_or(|kv| kv.covers(i, e.toks.len()))
                                           && e.toks.len() < req.prompt.len() && req.prompt.starts_with(&e.toks)
                                           && img_sig(req.vision.as_deref(), e.toks.len()) == e.img).map(|e| (e.toks.len(), i))
             }).max();
+            // 2. Otherwise check the cross-lane PFXPOOL3 pool (can restore onto ANY free lane!).
+            let pool_hit = if hit.is_none() && prefix_on && !pfx_pool.is_empty() && req.prompt.len() > 1 {
+                let end = req.prompt.len() - 1;
+                pfx_pool.lookup_matching(&req.prompt, end, |pe| {
+                    (spec.is_none() || pe.mtp.is_some())
+                        && img_sig(req.vision.as_deref(), pe.full.p) == pe.img
+                })
+            } else {
+                None
+            };
             let li = match hit { Some((_, i)) => i, None => *free.iter().min_by_key(|&&i| (cache[i].is_some(), last_use[i])).unwrap() };
             if let Some(kv) = lazy.as_mut() {
                 if !kv.fits_alone(li, end) {
@@ -550,10 +690,72 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
                     }
                     Err(err) => { ok = false; let _ = req.out.send(Ev::Done(Err(err))); }
                 }
+            } else if let Some((pidx, p)) = pool_hit {
+                // Archive outgoing lane entry before overwriting `lanes[li]` with the pooled entry.
+                if let Some(e) = cache[li].take() {
+                    let archived = if prefix_on && pfx_pool.on() && !e.toks.is_empty() && !pfx_pool.contains(&e.toks) {
+                        if let Ok(full) = g.save_full_kv(&lanes[li], e.toks.len()) {
+                            let bytes = e.snap.bytes().saturating_add(full.bytes());
+                            if let Some(ev) = pfx_pool.make_room(bytes, e.toks.len()) {
+                                let ev_ids: Vec<u64> = ev.iter().map(|x| x.buf.id).collect();
+                                drop(ev);
+                                let _ = g.mirror_pool_drop(&ev_ids);
+                                let id = next_pool_id;
+                                next_pool_id += 1;
+                                let _ = g.mirror_pool_save(li, id, e.toks.len());
+                                let rep = pfx_pool.insert(e.toks, bytes, super::prefix::PoolEntry { id, snap: e.snap, full, mtp: e.mtp, img: e.img });
+                                if !rep.is_empty() {
+                                    let rids: Vec<u64> = rep.iter().map(|x| x.buf.id).collect();
+                                    drop(rep);
+                                    let _ = g.mirror_pool_drop(&rids);
+                                }
+                                true
+                            } else {
+                                spare[li] = Some((e.snap, e.mtp));
+                                false
+                            }
+                        } else {
+                            spare[li] = Some((e.snap, e.mtp));
+                            false
+                        }
+                    } else {
+                        spare[li] = Some((e.snap, e.mtp));
+                        false
+                    };
+                    let _ = archived;
+                }
+                // Re-resolve by prompt in case `make_room` shifted indices; touch & restore onto `lanes[li]`.
+                let end = req.prompt.len() - 1;
+                if let Some((idx2, p2)) = pfx_pool.lookup_matching(&req.prompt, end, |pe| {
+                    (spec.is_none() || pe.mtp.is_some())
+                        && img_sig(req.vision.as_deref(), pe.full.p) == pe.img
+                }) {
+                    pfx_pool.touch(idx2);
+                    let pe = &pfx_pool.get(idx2).unwrap().buf;
+                    let r = g.mirror_pool_restore(li, pe.id, p2)
+                        .and_then(|_| g.snap_copy_local(&lanes[li], &pe.snap, false, p2))
+                        .and_then(|_| g.restore_full_kv(&lanes[li], &pe.full))
+                        .and_then(|_| match (spec.as_ref(), pe.mtp.as_ref()) {
+                            (Some(s), Some(ms)) => s.snap_restore(&g, li, ms),
+                            (Some(_), None) => Err(anyhow!("prefix pool: entry without drafter state")),
+                            _ => Ok(()),
+                        });
+                    match r {
+                        Ok(()) => {
+                            pf = p2;
+                            if let Some(ct) = req.cached_tokens.as_ref() { ct.store(p2, Ordering::Relaxed); }
+                            mt::add(&mt::PREFIX_HIT_TOKENS, p2 as u64);
+                            mt::inc(&mt::PREFIX_HITS);
+                        }
+                        Err(err) => { ok = false; let _ = req.out.send(Ev::Done(Err(err))); }
+                    }
+                } else {
+                    let _ = (pidx, p);
+                }
             }
             if !ok { continue; }
-            let saved = match (hit, spill.as_mut(), lazy.as_ref()) {
-                (None, Some(spill), Some(kv)) => {
+            let saved = match (hit.is_none() && pf == 0, spill.as_mut(), lazy.as_ref()) {
+                (true, Some(spill), Some(kv)) => {
                     let draft = cache[li].as_ref().map(|entry| &entry.mtp)
                         .or_else(|| spare[li].as_ref().map(|(_, draft)| draft));
                     let needs_snapshot = draft.is_none_or(|draft| spec.is_some() && draft.is_none());
@@ -574,7 +776,7 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
             if let (None, Some(spill), Some(kv), Some(entry)) = (hit, spill.as_mut(), lazy.as_ref(), cache[li].as_ref()) {
                 pool_try!(capture_if_mapped(spill, g, &lanes[li], kv, entry, "takeover"));
             }
-            retire_prefix(&mut cache[li], &mut spare[li]);
+            if lazy.is_some() { retire_prefix(&mut cache[li], &mut spare[li]); }
             if let (Some(spill), Some(saved)) = (spill.as_mut(), saved) {
                 // All prompt rows and the first decode row were ensured above.
                 if let Some(depth) = pool_try!(spill.restore(g, &lanes[li], spec.as_ref(), &mut spare[li], saved)) {
@@ -594,6 +796,35 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
             if let Some(kv) = lazy.as_mut() {
                 // A shorter miss can reuse these VAs without keeping the retired prompt's suffix.
                 pool_try!(kv.trim(li, end));
+            } else if let Some(e) = cache[li].take() {
+                let mut kept_in_pool = false;
+                if hit.is_none() && prefix_on && pfx_pool.on() && !e.toks.is_empty() && !pfx_pool.contains(&e.toks) {
+                    if let Ok(full) = g.save_full_kv(&lanes[li], e.toks.len()) {
+                        let bytes = e.snap.bytes().saturating_add(full.bytes());
+                        if let Some(ev) = pfx_pool.make_room(bytes, e.toks.len()) {
+                            let ev_ids: Vec<u64> = ev.iter().map(|x| x.buf.id).collect();
+                            drop(ev);
+                            let _ = g.mirror_pool_drop(&ev_ids);
+                            let id = next_pool_id;
+                            next_pool_id += 1;
+                            let _ = g.mirror_pool_save(li, id, e.toks.len());
+                            let rep = pfx_pool.insert(e.toks, bytes, super::prefix::PoolEntry { id, snap: e.snap, full, mtp: e.mtp, img: e.img });
+                            if !rep.is_empty() {
+                                let rids: Vec<u64> = rep.iter().map(|x| x.buf.id).collect();
+                                drop(rep);
+                                let _ = g.mirror_pool_drop(&rids);
+                            }
+                            kept_in_pool = true;
+                        } else {
+                            spare[li] = Some((e.snap, e.mtp));
+                        }
+                    } else {
+                        spare[li] = Some((e.snap, e.mtp));
+                    }
+                } else {
+                    spare[li] = Some((e.snap, e.mtp));
+                }
+                let _ = kept_in_pool;
             }
             lanes[li].pos = pf;
             if let Some(s) = spec.as_mut() { s.admit(li); }
@@ -603,7 +834,9 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
                 None
             };
             if let Some(rec) = copy_rec.as_mut() { rec.add_prompt(&req.prompt); }
-            act[li] = Some(Active { req, gen: 0, next: 0, step: 1, pf, copy_span: cs, gen_toks: Vec::new() });
+            let tb = req.think_budget.clone();
+            let schema = req.schema.clone().map(crate::json_schema::SchemaTracker::new);
+            act[li] = Some(Active { req, gen: 0, next: 0, step: 1, pf, copy_span: cs, gen_toks: Vec::new(), think_budget: tb, schema });
         }
         // KV pool: every decoding lane needs its next row mapped before any forward (piggyback included),
         // else it ends with finish=length.
@@ -695,6 +928,22 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
                         // Sample prefill-last (step 0 -> seed = mix(req.seed)) + decode rows together!
                         let samp_res = (|| -> Result<Vec<u32>> {
                             let reqs: Vec<&Active> = sample_lanes.iter().map(|&i| act[i].as_ref().unwrap()).collect();
+                            if reqs.iter().any(|a| has_penalties(&a.req)) {
+                                let single_toks: Vec<[u32; 1]> = reqs.iter().map(|a| [a.next]).collect();
+                                let segs: Vec<(&[u32], &[u32], f32, f32, f32)> = reqs.iter().enumerate().map(|(k, a)| {
+                                    let gen: &[u32] = if last && k == 0 { &[] } else { a.gen_toks.as_slice() };
+                                    (gen, &single_toks[k][..], a.req.repetition_penalty, a.req.frequency_penalty, a.req.presence_penalty)
+                                }).collect();
+                                if let Some(sp) = crate::sampler::build_sparse_penalties(&segs) {
+                                    g.apply_penalties_sparse(&ws, &sp)?;
+                                }
+                            }
+                            if reqs.iter().any(|a| a.schema.as_ref().is_some_and(|s| s.is_armed())) {
+                                let row_masks: Vec<Option<Arc<Vec<u32>>>> = reqs.iter().map(|a| a.schema.as_ref().and_then(|s| s.allowed_bitset())).collect();
+                                if let Some((words, flags, nw)) = crate::json_schema::pack_row_bitsets(&row_masks, v) {
+                                    g.apply_schema_mask(&ws, row_masks.len(), &words, nw, &flags)?;
+                                }
+                            }
                             let seeds: Vec<u64> = reqs.iter().enumerate().map(|(k, a)| {
                                 if last && k == 0 { mix(a.req.seed) } else { mix(a.req.seed ^ mix(a.step)) }
                             }).collect();
@@ -710,7 +959,7 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
                             let mut fallback_idx = Vec::new();
                             for (j, a) in reqs.iter().enumerate() {
                                 if needs_cpu(&a.req) {
-                                    if let Some(tok) = sample_from_topk128(&tk_rows[j], a.req.temperature, a.req.top_p, a.req.top_k, seeds[j]) {
+                                    if let Some(tok) = sample_from_topk128_min_p(&tk_rows[j], a.req.temperature, a.req.top_p, a.req.min_p, a.req.top_k, seeds[j]) {
                                         out[j] = tok;
                                         mt::inc(&mt::FWD_GPU_SAMPLED);
                                     } else {
@@ -732,7 +981,7 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
                                 for j in fallback_idx {
                                     let a = reqs[j];
                                     mt::inc(&mt::FWD_CPU_SAMPLED);
-                                    out[j] = cpu_sample(&l[j * v..(j + 1) * v], a.req.temperature, a.req.top_p, a.req.top_k, seeds[j]);
+                                    out[j] = cpu_sample_min_p(&l[j * v..(j + 1) * v], a.req.temperature, a.req.top_p, a.req.min_p, a.req.top_k, seeds[j]);
                                 }
                             }
                             Ok(out)
@@ -853,7 +1102,8 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
                 let a = act[li].as_ref().unwrap();
                 let rem_gen = a.req.max_new.saturating_sub(a.gen);
                 let rem_ctx = lanes[li].max_ctx.saturating_sub(lanes[li].pos + 2);
-                (a.req.temperature <= 0.0, a.next, rem_gen.saturating_sub(1).min(rem_ctx))
+                let room = if a.schema.is_some() { 0 } else { crate::think_budget::clamp_drafts(rem_gen.saturating_sub(1).min(rem_ctx), a.think_budget.as_ref()) };
+                (a.req.temperature <= 0.0, a.next, room)
             };
             if is_greedy && room >= 2 {
                 let p0 = lanes[li].pos;
@@ -870,10 +1120,14 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
                     let mut vtoks = Vec::with_capacity(1 + WFD_STEPS);
                     vtoks.push(cur_tok);
                     vtoks.extend_from_slice(&drafts);
-                    ws.greedy_head = true;
+                    let has_pen = has_penalties(&act[li].as_ref().unwrap().req);
+                    ws.greedy_head = !has_pen && act[li].as_ref().unwrap().schema.is_none();
                     let vr = g.verify_lanes(&mut ws, &lanes, &[(li, &vtoks[..])], true);
                     ws.greedy_head = false;
                     vr?;
+                    if has_pen {
+                        apply_verify_penalties(&g, &ws, &[li], &act, &[vtoks])?;
+                    }
                     let verified = g.sample(&mut ws, &[0.0; 1 + WFD_STEPS], &[0; 1 + WFD_STEPS])?;
                     Ok((drafts, verified))
                 })();
@@ -938,7 +1192,9 @@ fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: b
         } else {
             // one launch per op for all lanes, device-side positions: the step is one CUDA graph replay
             let rl: Vec<(usize, u32)> = rows.iter().zip(&ids).map(|(&i, &t)| (i, t)).collect();
-            ws.greedy_head = rows.len() <= MAX_OUT && rows.iter().all(|&i| act[i].as_ref().unwrap().req.temperature <= 0.0);
+            let any_pen = rows.iter().any(|&i| has_penalties(&act[i].as_ref().unwrap().req));
+            let any_schema = rows.iter().any(|&i| act[i].as_ref().unwrap().schema.is_some());
+            ws.greedy_head = !any_pen && !any_schema && rows.len() <= MAX_OUT && rows.iter().all(|&i| act[i].as_ref().unwrap().req.temperature <= 0.0);
             let r = g.decode_lanes(&mut ws, &lanes, &rl, true);
             ws.greedy_head = false;
             r
@@ -988,22 +1244,30 @@ fn tp_fatal(g: &GpuModel, e: &anyhow::Error) {
     std::process::exit(70);
 }
 
-pub(crate) fn needs_cpu(r: &Req) -> bool { r.temperature > 0.0 && (r.top_p < 1.0 || r.top_k > 0) }
+pub(crate) fn needs_cpu(r: &Req) -> bool { r.temperature > 0.0 && (r.top_p < 1.0 || r.top_k > 0 || r.min_p > 0.0) }
 
 pub(crate) fn first_token(g: &GpuModel, ws: &mut Work, req: &Req, row: usize, v: usize) -> Result<u32> {
+    if let Some(sm) = req.schema.as_ref() {
+        let tr = crate::json_schema::SchemaTracker::new(sm.clone());
+        let mut row_masks = vec![None; row + 1];
+        row_masks[row] = tr.allowed_bitset();
+        if let Some((words, flags, nw)) = crate::json_schema::pack_row_bitsets(&row_masks, v) {
+            g.apply_schema_mask(ws, row + 1, &words, nw, &flags)?;
+        }
+    }
     if needs_cpu(req) {
         let seed = mix(req.seed);
         if req.top_k <= 128 {
             let inv_t = vec![1.0 / req.temperature; row + 1];
             let tk = g.vp_topk128(ws, row + 1, &inv_t)?;
-            if let Some(tok) = sample_from_topk128(&tk[row], req.temperature, req.top_p, req.top_k, seed) {
+            if let Some(tok) = sample_from_topk128_min_p(&tk[row], req.temperature, req.top_p, req.min_p, req.top_k, seed) {
                 mt::inc(&mt::FWD_GPU_SAMPLED);
                 return Ok(tok);
             }
         }
         mt::inc(&mt::FWD_CPU_SAMPLED);
         let l = g.logits_host(ws, row + 1)?;
-        Ok(cpu_sample(&l[row * v..(row + 1) * v], req.temperature, req.top_p, req.top_k, seed))
+        Ok(cpu_sample_min_p(&l[row * v..(row + 1) * v], req.temperature, req.top_p, req.min_p, req.top_k, seed))
     } else {
         mt::inc(&mt::FWD_GPU_SAMPLED);
         Ok(g.sample(ws, &[req.temperature], &[mix(req.seed)])?[0])
@@ -1012,6 +1276,21 @@ pub(crate) fn first_token(g: &GpuModel, ws: &mut Work, req: &Req, row: usize, v:
 
 fn sample_rows(g: &GpuModel, ws: &mut Work, rows: &[usize], act: &[Option<Active>], v: usize) -> Result<Vec<u32>> {
     let reqs: Vec<&Active> = rows.iter().map(|&i| act[i].as_ref().unwrap()).collect();
+    if reqs.iter().any(|a| has_penalties(&a.req)) {
+        let single_toks: Vec<[u32; 1]> = reqs.iter().map(|a| [a.next]).collect();
+        let segs: Vec<(&[u32], &[u32], f32, f32, f32)> = reqs.iter().enumerate().map(|(k, a)| {
+            (a.gen_toks.as_slice(), &single_toks[k][..], a.req.repetition_penalty, a.req.frequency_penalty, a.req.presence_penalty)
+        }).collect();
+        if let Some(sp) = crate::sampler::build_sparse_penalties(&segs) {
+            g.apply_penalties_sparse(ws, &sp)?;
+        }
+    }
+    if reqs.iter().any(|a| a.schema.as_ref().is_some_and(|s| s.is_armed())) {
+        let row_masks: Vec<Option<Arc<Vec<u32>>>> = reqs.iter().map(|a| a.schema.as_ref().and_then(|s| s.allowed_bitset())).collect();
+        if let Some((words, flags, nw)) = crate::json_schema::pack_row_bitsets(&row_masks, v) {
+            g.apply_schema_mask(ws, row_masks.len(), &words, nw, &flags)?;
+        }
+    }
     let seeds: Vec<u64> = reqs.iter().map(|a| mix(a.req.seed ^ mix(a.step))).collect();
     let any_cpu = reqs.iter().any(|a| needs_cpu(&a.req));
     if !any_cpu {
@@ -1027,7 +1306,7 @@ fn sample_rows(g: &GpuModel, ws: &mut Work, rows: &[usize], act: &[Option<Active
     let mut fallback_idx = Vec::new();
     for (j, a) in reqs.iter().enumerate() {
         if needs_cpu(&a.req) {
-            if let Some(tok) = sample_from_topk128(&tk_rows[j], a.req.temperature, a.req.top_p, a.req.top_k, seeds[j]) {
+            if let Some(tok) = sample_from_topk128_min_p(&tk_rows[j], a.req.temperature, a.req.top_p, a.req.min_p, a.req.top_k, seeds[j]) {
                 out[j] = tok;
                 mt::inc(&mt::FWD_GPU_SAMPLED);
             } else {
@@ -1052,7 +1331,7 @@ fn sample_rows(g: &GpuModel, ws: &mut Work, rows: &[usize], act: &[Option<Active
         for j in fallback_idx {
             let a = reqs[j];
             mt::inc(&mt::FWD_CPU_SAMPLED);
-            out[j] = cpu_sample(&l[j * v..(j + 1) * v], a.req.temperature, a.req.top_p, a.req.top_k, seeds[j]);
+            out[j] = cpu_sample_min_p(&l[j * v..(j + 1) * v], a.req.temperature, a.req.top_p, a.req.min_p, a.req.top_k, seeds[j]);
         }
     }
     Ok(out)
@@ -1061,9 +1340,22 @@ fn sample_rows(g: &GpuModel, ws: &mut Work, rows: &[usize], act: &[Option<Active
 /// Emit `a.next`; false when the request is finished (Done sent).
 pub(crate) fn emit_tok(a: &mut Active, eos: &[u32], max_ctx: usize, pos: usize) -> bool {
     if a.req.cancel.load(Ordering::Relaxed) { let _ = a.req.out.send(Ev::Done(Ok(End::Stop))); return false; }
-    let t = a.next;
+    let t = crate::think_budget::filter_tok(&mut a.think_budget, a.next);
+    if t != a.next {
+        a.next = t;
+        if let Some(last) = a.gen_toks.last_mut() { *last = t; }
+    }
     if a.req.out.send(Ev::Tok(t)).is_err() { return false; }
     a.gen += 1;
+    if let Some(st) = a.schema.as_mut() {
+        match st.step(t) {
+            crate::json_schema::SchemaStep::Continue => {}
+            crate::json_schema::SchemaStep::Complete | crate::json_schema::SchemaStep::Invalid => {
+                let _ = a.req.out.send(Ev::Done(Ok(End::Stop)));
+                return false;
+            }
+        }
+    }
     if eos.contains(&t) { let _ = a.req.out.send(Ev::Done(Ok(End::Stop))); return false; }
     if a.gen >= a.req.max_new || pos + 1 >= max_ctx { let _ = a.req.out.send(Ev::Done(Ok(End::Length))); return false; }
     true
@@ -1107,4 +1399,73 @@ fn splice_images(g: &GpuModel, vis: &mut Option<VisionGpu>, cache: &mut TowerCac
         mt::add(&mt::VIS_SPLICED_ROWS, n as u64);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod topk128_min_p_tests {
+    use super::*;
+    use crate::inkling2::mtp::policy::trunc_probs_min_p;
+
+    fn make_topk128(logits: &[f32], t: f32) -> TopK128Row {
+        let mut idx: Vec<usize> = (0..logits.len()).collect();
+        idx.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+        let mx = logits[idx[0]] as f64;
+        let it = 1.0 / (t as f64);
+        let total_sumexp: f64 = logits.iter().map(|&v| ((v as f64 - mx) * it).exp()).sum();
+        let cands: Vec<(f32, u32)> = idx.into_iter().take(128).map(|i| (logits[i], i as u32)).collect();
+        TopK128Row { cands, global_max: mx, total_sumexp }
+    }
+
+    #[test]
+    fn topk128_min_p_matches_cpu_sample_and_trunc_probs() {
+        // 256-token synthetic vocab with decaying logits so <128 clear min_p
+        let mut logits = vec![-20.0f32; 256];
+        for i in 0..256 {
+            logits[i] = 5.0 - 0.12 * (i as f32);
+        }
+        // Permute a few top peaks so indices are non-monotonic
+        logits.swap(0, 73);
+        logits.swap(1, 199);
+        logits.swap(2, 12);
+
+        let configs = [
+            (0.7f32, 1.0f32, 0.05f32, 0usize),
+            (0.8, 0.9, 0.05, 0),
+            (0.8, 0.9, 0.08, 40),
+            (1.0, 0.95, 0.15, 0),
+            (0.6, 1.0, 0.25, 16),
+        ];
+        for &(t, top_p, min_p, top_k) in &configs {
+            let row = make_topk128(&logits, t);
+            let supp = trunc_support_from_topk128_min_p(&row, t, top_p, min_p, top_k)
+                .expect("peaked distribution must stay on fast TopK128 path");
+            let full = trunc_probs_min_p(&logits, t, top_p, min_p, top_k);
+
+            // Every non-zero probability in full must match supp to 1e-12
+            let mut full_nz: Vec<(u32, f64)> = full.iter().enumerate()
+                .filter(|&(_, &p)| p > 0.0)
+                .map(|(i, &p)| (i as u32, p))
+                .collect();
+            let mut supp_sorted = supp.clone();
+            supp_sorted.sort_by_key(|&(id, _)| id);
+            full_nz.sort_by_key(|&(id, _)| id);
+            assert_eq!(supp_sorted.len(), full_nz.len(), "support len mismatch for ({t},{top_p},{min_p},{top_k})");
+            for (&(i1, p1), &(i2, p2)) in supp_sorted.iter().zip(&full_nz) {
+                assert_eq!(i1, i2);
+                assert!((p1 - p2).abs() < 1e-12, "prob mismatch for tok {i1}: {p1} vs {p2}");
+            }
+
+            // Sampled token must match cpu_sample_min_p identically across seeds
+            for seed in 0..32u64 {
+                let fast = sample_from_topk128_min_p(&row, t, top_p, min_p, top_k, seed).unwrap();
+                let slow = cpu_sample_min_p(&logits, t, top_p, min_p, top_k, seed);
+                assert_eq!(fast, slow, "draw mismatch at seed {seed} for ({t},{top_p},{min_p},{top_k})");
+            }
+        }
+
+        // Flat distribution where all 128 candidates clear min_p with top_k==0 must cleanly return None (full-vocab fallback)
+        let flat = vec![1.0f32; 256];
+        let flat_row = make_topk128(&flat, 1.0);
+        assert!(trunc_support_from_topk128_min_p(&flat_row, 1.0, 1.0, 0.05, 0).is_none());
+    }
 }

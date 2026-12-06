@@ -402,7 +402,7 @@ mod tests {
         assert_eq!(srv.matches("crate::kv_vmm::bind_notice()").count(), 1, "http_listen owns the fallback notice");
         let inkling = include_str!("inkling2/serve/mod.rs");
         assert!(inkling.contains("crate::server::http_listen(port)"));
-        assert!(!inkling.contains("kv_vmm::bind_notice()"), "Inkling uses the shared bind notice");
+        assert_eq!(inkling.matches("kv_vmm::bind_notice()").count(), 1, "Inkling also supports externally supplied listeners");
         let load = include_str!("exl3_forward/load.rs");
         assert!(load.contains("crate::kv_vmm::note_tp_role()"), "a TP load turns the pool off before any plane exists");
         let b = include_str!("exl3_serve/builder.rs");
