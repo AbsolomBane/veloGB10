@@ -53,6 +53,7 @@ All numbers are **directly measured** on GB10 clusters (DGX Spark, 128 GB unifie
 | **Qwen4-35B-A3B** | Asym-TFQ5 3.00–4.00bpw + DFlash2-NVFP4 | `252.8` / `234.8–242.7` (TP=8 3.00bpw) | `3,700` (31K, TP=8) | c=8: `490.6 / 589.4` | TP=1–8 |
 | **MiniCPM5-15B-A2.5B** | Asym-TFQ5-3.00bpw + DWarp-v1 | `612.3`–`682` / `368.7–621` tok/s (TP=8) | `2,093` (33K NIAH PASS) | c=32: `2,341.2` agg (DP4×TP2) | TP=1–8 + Pool |
 | **RecursiveSI Flint-v1.1** | NVFP4 / Asym-TFQ5-3.0bpw + Flint-DFlash2 | `116.1` / `165.1 med / 184.9 peak` tok/s | — | — | TP=1–8 |
+| **Qwen4-35B-A3B** | EXL3 5.13 bpw (MTP off) | `55` tok/s (T=0) | — | — | TP=1 |
 | **Qwen3.6-35B-A3B** | EXL3 3.5 bpw / NVFP4 + DFlash | `138.2` / `145.0` (EXL3) tok/s | `1,248` (2K NVFP4) | — | TP=1–8 |
 | **Qwen3.5 family** (0.8B–122B) | NVFP4-MIXED | `270.7` (0.8B) – `46.1` (122B) tok/s | `504` (122B, 2K) | c=4: `706.4 / 582.8` (0.8B) | TP=1–8 |
 | **Tencent Hy3** (295B-A21B) | NVFP4 (kv=q4) | `~25` tok/s | fits 256K ctx | — | TP=1–8 |
@@ -76,6 +77,7 @@ All numbers are **directly measured** on GB10 clusters (DGX Spark, 128 GB unifie
 | [NAIVE_N0.5_FLASH_SETUP.md](docs/usage-guides/NAIVE_N0.5_FLASH_SETUP.md) | Naive-N0.5-Flash (309B MoE, EXL3) |
 | [QWEN_38_FLASH_NEXT_SETUP.md](docs/usage-guides/QWEN_38_FLASH_NEXT_SETUP.md) | Qwen3.8-Flash-Next (EXL3 packs) |
 | [QWEN_38_FLASH_NEXT_FP4_LOCAL_SETUP.md](docs/usage-guides/QWEN_38_FLASH_NEXT_FP4_LOCAL_SETUP.md) | Qwen3.8-Flash-Next (FP4-Local) |
+| [QWEN4_35B_A3B_SETUP.md](docs/usage-guides/QWEN4_35B_A3B_SETUP.md) | Qwen4-35B-A3B (EXL3, TP=1) |
 | [QWEN_27B_SETUP.md](docs/usage-guides/QWEN_27B_SETUP.md) | Qwen3.8-27B (NVFP4 / FP8 / EXL3) |
 | [QWEN_35_36_FAMILY_SETUP.md](docs/usage-guides/QWEN_35_36_FAMILY_SETUP.md) | Qwen3.5 / Qwen3.6 family + drop-in packs |
 | [HY3_SETUP.md](docs/usage-guides/HY3_SETUP.md) | Tencent Hy3 (295B-A21B) |
