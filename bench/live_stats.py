@@ -41,6 +41,33 @@ _steps = deque(maxlen=60)   # (t, scheduler_steps_total, requests_running) from 
 _arm = deque(maxlen=60)    # (t, arm_tok_total, arm_ms_total) v0.7.5
 _ctx = {}
 _kv = deque(maxlen=60)     # (monotonic time, used KV rows, decode tokens, running requests, restore hits)
+_lanes = deque(maxlen=60)  # (monotonic time, {lane: active positions}): per-lane decode / prefill
+_th = deque(maxlen=120)    # (monotonic time, paced s, holds, hottest zone C, guard on): engine thermal guard
+_spec = deque(maxlen=900)  # (monotonic time, draft, accepted, emitted, rounds): these move when a request finishes
+
+
+def lane_rates(window):
+    """Per lane over the last `window` s -> (span, {lane: decode tok/s}, {lane: prefill tok/s}).
+    A small step on a running lane is decode; a large jump is a prefill chunk. A lane that just
+    started (0 -> N) mixes cache restore with prefill, so it is not counted."""
+    now = time.monotonic(); r = [x for x in _lanes if now - x[0] <= window]
+    dec, pf = {}, {}
+    if len(r) < 2 or r[-1][0] - r[0][0] < min(2.0, window / 2): return None, dec, pf
+    span = r[-1][0] - r[0][0]
+    for (t0, p0), (t1, p1) in zip(r, r[1:]):
+        dt = t1 - t0
+        for lane, v in p1.items():
+            a = p0.get(lane, 0)
+            if a <= 0 or v <= a: continue
+            if v - a <= 250 * dt: dec[lane] = dec.get(lane, 0) + v - a
+            else: pf[lane] = pf.get(lane, 0) + v - a
+    return span, {k: x / span for k, x in dec.items()}, {k: x / span for k, x in pf.items()}
+
+
+def first_last(q, window):
+    """First and last sample inside the window, or None."""
+    now = time.monotonic(); r = [x for x in q if now - x[0] <= window]
+    return (r[0], r[-1]) if len(r) >= 2 else None
 _pf = {}                   # last request: real prefill = (prompt - cached) / TTFT
 def prefill_live(window=12.0):
     """Estimate wall-clock prefill speed from completed chunks within a stable window."""
@@ -90,6 +117,11 @@ def native():
                 active = d.get("velogb10_kv_lane_positions_used" + labels, 0)
                 dormant = d.get("velogb10_kv_lane_positions_cached" + labels, 0)
                 lanes.append((int(lane[1]), active, dormant, capacity))
+        _lanes.append((time.monotonic(), {l: a for l, a, _, _ in lanes}))
+        _th.append((time.monotonic(), g("velogb10_thermal_paced_seconds_total"), g("velogb10_thermal_holds_total"),
+                    d.get('velogb10_thermal_celsius{which="now"}'), d.get("velogb10_thermal_guard", 0)))
+        _spec.append((time.monotonic(), g("velogb10_spec_draft_tokens_total"), g("velogb10_spec_accepted_tokens_total"),
+                      g("velogb10_spec_emitted_tokens_total"), g("velogb10_spec_rounds_total")))
         lane_used, lane_cap = max(((active, capacity) for _, active, _, capacity in lanes), default=(0, 0))
         _ctx.update(used=g("velogb10_kv_positions_used"), lane_used=lane_used, lane_cap=lane_cap,
                     running=d.get("velogb10_requests_running"), lanes=sorted(lanes),
@@ -97,7 +129,7 @@ def native():
                     generated=g("velogb10_generation_tokens_total"),
                     prompt=g("velogb10_prompt_tokens_total"), cached=g("velogb10_prompt_tokens_cached_total"),
                     cached_positions=g("velogb10_kv_positions_cached"), pool_mode=d.get("velogb10_kv_vmm_mode"),
-                    pool_bytes=g("velogb10_kv_vmm_pool_bytes"))
+                    pool_bytes=g("velogb10_kv_vmm_pool_bytes"), pool_mapped=g("velogb10_kv_vmm_mapped_bytes"))
         restore_hits = g("velogb10_prefix_pool_hits_total") + g("velogb10_kv_spill_hits_total")
         _kv.append((time.monotonic(), _ctx["used"], tok, g("velogb10_requests_running"), restore_hits))
         tc, ts = g("velogb10_time_to_first_token_seconds_count"), g("velogb10_time_to_first_token_seconds_sum")
@@ -309,11 +341,20 @@ def render(m, j, peak):
     if (running := _ctx.get("running")) is not None:
         lanes = _ctx["lanes"]
         slots = f" / {len(lanes)}" if lanes else ""
-        L.append("  ACTIVE LANES " + bold(f"{running:.0f}{slots}") + dim(f"   finished {_ctx['finished']:,.0f}"))
+        _, dec5, pf5 = lane_rates(5.0)
+        busy = [l for l, a, _, _ in lanes if a > 0]
+        nd = sum(1 for l in busy if l in dec5); npf = sum(1 for l in busy if l in pf5 and l not in dec5)
+        # requests_running counts requests holding a lane; one that is still restoring its context has no positions yet
+        states = (dim("   ·  ") + grn(f"decoding {nd}") + dim(" · ") + cya(f"prefill {npf}") + dim(" · ") +
+                  yel(f"waiting {len(busy) - nd - npf}") +
+                  (dim(" · ") + yel(f"starting {running - len(busy):.0f}") if running > len(busy) else "")) if running else ""
+        L.append("  ACTIVE LANES " + bold(f"{running:.0f}{slots}") + states + dim(f"   finished {_ctx['finished']:,.0f}"))
         L.append(dim(f"           prompt total {_ctx['prompt']:,.0f}   generated total {_ctx['generated']:,.0f}"))
         for lane, active, dormant, capacity in lanes:
             if active:
-                detail = grn(f"active context {active:,.0f}")
+                detail = grn(f"active context {active:,.0f}") + (
+                    grn(f" · decode {dec5[lane]:.0f} tok/s") if lane in dec5 else
+                    cya(" · prefill") if lane in pf5 else yel(" · waiting"))
             elif dormant:
                 detail = cache_green(f"KV dormant {dormant:,.0f}")
             else:
@@ -334,16 +375,24 @@ def render(m, j, peak):
                  f"   finished {int(m.get('velo:request_success_total', 0))}"))
         L.append(dim(f"           prompt total {int(m.get('velo:prompt_tokens_total', 0)):,}   generated total {int(m.get('velo:generation_tokens_total', 0)):,}"))
     L.append("")
+    # Aggregate decode = sum of the small per-lane decode steps over 5 s. The spec_lanes arm counters give
+    # one lane's rate (serial arm only), and generation/spec_* totals only move when a request finishes.
     dm = j.decode_live(); pl, sps = plain_live(j.rps())
-    dl = (dm or 0.0) + (pl or 0.0) if (dm is not None or pl is not None) else None
-    al, ac = decode_arm()
-    if j.decode_live() is None and al is not None: dl, pl = al, None   # v0.7.5+: pure decode from native counters
+    dl = (dm or 0.0) + (pl or 0.0) if (dm is not None or pl is not None) else None   # older engines with [spec-pass]
+    span5, dec5, _ = lane_rates(5.0)
+    if span5 is not None: dl, pl = sum(dec5.values()), None
     if dl is not None and dl > 0: peak[0] = max(peak[0], dl)
-    L.append(bold("  DECODE LIVE") + dim("  (MTP rounds/s x tokens/round, 15 s window)"))
-    L.append("    now      " + (grn(f"{dl:7.1f} tok/s") if dl else dim("      - tok/s")) +
-             dim("   peak ") + grn(f"{peak[0]:.1f}") + dim(f"   tok/round {j.tok_per_round:.2f}"))
-    if al is not None and pl is None:
-        L.append(dim(f"    pure decode from native counters (no prefill)   average since boot {ac or 0:.1f} tok/s"))
+    L.append(bold("  DECODE LIVE") + dim("  (all lanes, sum of decode steps, 5 s window)"))
+    per = f"   {dl / len(dec5):.1f} tok/s per decoding lane" if dl and dec5 else ""
+    L.append("    now      " + ((grn if dl else yel)(f"{dl:7.1f} tok/s") if dl is not None else dim("      - tok/s")) +
+             dim("   peak ") + grn(f"{peak[0]:.1f}") + dim(per))
+    sp = first_last(_spec, 120.0)
+    if sp:
+        (_, d0, a0, e0, r0), (_, d1, a1, e1, r1) = sp
+        if r1 > r0 and d1 > d0:
+            L.append(dim(f"    MTP last 2 min: {(e1 - e0) / (r1 - r0):.2f} tok/round · acceptance {(a1 - a0) / (d1 - d0) * 100:.0f}%"))
+        elif r1 > 0 and d1 > 0:
+            L.append(dim(f"    MTP since boot: {e1 / r1:.2f} tok/round · acceptance {a1 / d1 * 100:.0f}%"))
     if "used" in _ctx:
         if _ctx["lane_cap"]:
             L.append(dim(f"    Largest lane {_ctx['lane_used']:,.0f} / {_ctx['lane_cap']:,.0f} tokens"))
@@ -351,7 +400,9 @@ def render(m, j, peak):
         if pr := _ctx["prompt"]:
             L.append(dim(f"    Prompt cache {_ctx['cached'] / pr * 100:.0f}% of {pr:,.0f} tokens since boot"))
     pv = prefill_live()
-    L.append(bold("  PREFILL") + dim("  (live estimate from KV progress over 12 s)"))
+    span12, _, pf12 = lane_rates(12.0)
+    if span12 is not None: pv = sum(pf12.values())
+    L.append(bold("  PREFILL") + dim("  (live: prefill chunks on running lanes, 12 s window)"))
     L.append("    live est " + (cya(f"{pv:7.0f} tok/s") if pv else dim("      - tok/s")))
     if _pf.get("last"):
         v, new, hit, dt, t = _pf["last"]
@@ -397,14 +448,23 @@ def render(m, j, peak):
         used = act + cac
         usage = f" {used / 1e6:.2f}/{cap / 1e6:.2f}M tokens (est. cap)"
         L.append(bold("  KV POOL") + "   " + kv_pool_bar(act, cac, cap) + usage)
-        L.append("           " + grn(f"active {act:,.0f}") + " + " + cache_green(f"cache {cac:,.0f}"))
+        mp, pb = _ctx.get("pool_mapped") or 0, _ctx.get("pool_bytes") or 0
+        L.append("           " + grn(f"active {act:,.0f}") + " + " + cache_green(f"cache {cac:,.0f}") +
+                 (dim(f"   mapped {mp / 2**30:.1f} / {pb / 2**30:.1f} GiB") if pb else ""))
     pz = os.path.expanduser("~/logs/velo-guard.log")
     if os.path.exists(pz) and os.path.getsize(pz):
         L.append("    " + red("memory guard stepped in: ") + open(pz).read().strip().splitlines()[-1])
     g, s, n = temperatures()
     t = lambda v, p: dim("-") if v is None else (red if v >= p else grn)(f"{v:.0f} °C")
     L.append("")
-    L.append(bold("  TEMP") + "   GPU " + t(g, 85) + dim("   SoC/CPU ") + t(s, 90) + dim("   NVMe ") + t(n, 70) + dim("   (every 2 s)"))
+    L.append(bold("  TEMP") + "   GPU " + t(g, 85) + dim("   SoC/CPU ") + t(s, 85) + dim("   NVMe ") + t(n, 70) + dim("   (every 2 s)"))
+    th = first_last(_th, 30.0)
+    if th and th[1][4]:   # --thermal-guard: the engine paces GPU work from the soft limit and holds at the hard one
+        (t0, p0, h0, _, _), (t1, p1, h1, tv, _) = th
+        frac = (p1 - p0) / (t1 - t0) if t1 > t0 else 0.0
+        L.append("    engine thermal guard " + (t(tv, 85) if tv is not None else dim("-")) + dim(" (hottest zone)") +
+                 "   paced " + (red if frac > 0.05 else yel if frac > 0 else grn)(f"{frac * 100:.0f}%") + dim(" of last 30 s") +
+                 "   holds " + (red if h1 > h0 else grn)(f"+{h1 - h0:.0f}") + dim(f"   (total {h1:.0f})"))
     L.append(dim("  Ctrl+C to exit"))
     return L
 
