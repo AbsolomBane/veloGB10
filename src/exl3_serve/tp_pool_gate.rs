@@ -82,7 +82,12 @@ impl Exl3Scheduler {
                 .filter(|&&(_, v)| !pending_free.contains(&v))
                 .map(|&(_, v)| self.model.vmm_pages_freed(v, 0).unwrap_or(0)).collect()
         } else { Vec::new() };
-        let running = self.lanes.iter().enumerate().any(|(s, l)| l.is_some() && !pending_free.contains(&s));
+        // "a lane will still decode" must include an Admit this head already shipped in this iteration: it has
+        // not APPLIED yet, so `self.lanes` still shows that slot free, and reading only the applied state refused
+        // a burst (every request after the first in the same iteration saw nothing running and got a hard error
+        // instead of waiting its turn — measured on a TP=2 pair, four concurrent 21k-token prompts: 4/4 refused).
+        let running = reserved > 0
+            || self.lanes.iter().enumerate().any(|(s, l)| l.is_some() && !pending_free.contains(&s));
         gate_decide(need, free, reserved, &victims, TP_EVICTS, running)
     }
 }

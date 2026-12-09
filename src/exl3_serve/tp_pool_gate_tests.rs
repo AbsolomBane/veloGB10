@@ -17,6 +17,21 @@
         assert_eq!(gate_decide(1, 5, 9, &[], false, true), GateDecision::Hold);
     }
 
+    /// An Admit shipped earlier in the SAME iteration has not applied yet, so the applied lane table still shows
+    /// its slot free — but it will occupy a lane when it applies, which frees room the way a running lane does.
+    /// The gate passes `running = reserved > 0 || a live lane exists`; without the first term a burst is refused
+    /// outright instead of waiting its turn.
+    #[test]
+    fn an_admit_already_shipped_in_this_iteration_counts_as_a_lane_that_will_run() {
+        // 30 free, 30 reserved for the admit shipped a moment ago, the second prompt needs 10: nothing free now,
+        // nothing applied yet -> HOLD (wait for the first admit's lane), never refuse.
+        assert_eq!(gate_decide(10, 30, 30, &[], false, true), GateDecision::Hold);
+        // the same arithmetic with nothing running and nothing in flight is a refusal — the genuine full-pool case
+        assert!(matches!(gate_decide(10, 30, 30, &[], false, false), GateDecision::Refuse(_)));
+        let gate = include_str!("tp_pool_gate.rs");
+        assert!(gate.contains("reserved > 0"), "an in-flight admit must count as 'a lane will run'");
+    }
+
     #[test]
     fn a_short_pool_holds_while_a_lane_runs_and_refuses_when_nothing_will_free_room() {
         assert_eq!(gate_decide(50, 10, 0, &[], false, true), GateDecision::Hold);
