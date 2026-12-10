@@ -488,7 +488,48 @@ impl BatchScheduler {
                 }
             }
         }
+        s.trace_q4_prefill_mem("boot", None, 0);
         s
+    }
+
+    pub(super) fn trace_q4_prefill_mem(&self, phase: &str, slot: Option<usize>, pos: usize) {
+        if !self.gpu.cfg().is_q4() || !crate::opts::on(crate::opt!("q4-prefill-mem-trace")) {
+            return;
+        }
+
+        use cudarc::driver::DeviceSlice;
+
+        let dev = self.gpu.dev();
+        let cuda_mem = dev.bind_to_thread()
+            .and_then(|_| cudarc::driver::result::mem_get_info()).ok();
+        let (driver_reserved, driver_used) = crate::uma_mem::pool_mem(dev);
+        let (rss_anon, rss_shmem) = crate::uma_mem::rss();
+        let available = crate::uma_mem::avail();
+        let residual_len = self.gpu.mtp_hidden_width() * RING_CKPT_STRIDE;
+        let idle_bf16_residual_size = self.pool.cached_bf16_bytes_with_len(residual_len);
+        let mut sealed_bytes = 0;
+        let mut sealed_token_blocks_capacity = 0;
+        let mut seal_layers = 0;
+        for layer in self.state.sealkv_layers.iter().flatten() {
+            sealed_bytes += layer.sealed_buf.len();
+            sealed_token_blocks_capacity += layer.max_blocks * self.state.kv_slots;
+            seal_layers += 1;
+        }
+        let sealed_token_blocks_live = self.state.sealkv_seal_end_host.iter()
+            .map(|&end| end.saturating_sub(crate::gpu::SEALKV_SINK_CAP) / crate::gpu::SEALKV_BLK_TOKENS)
+            .sum::<usize>() * seal_layers;
+        crate::reprintln!(
+            "[q4-prefill-mem] rank={} phase={phase} slot={slot:?} pos={pos} \
+             scratch_idle_bytes={} idle_bf16_residual_size_bytes={idle_bf16_residual_size} \
+             prefix_bytes={} prefix_entries={} prefix_cap_bytes={} \
+             sealed_bytes={sealed_bytes} sealed_token_blocks_capacity={sealed_token_blocks_capacity} \
+             sealed_token_blocks_live={sealed_token_blocks_live} \
+             cuda_free_total_bytes={cuda_mem:?} cuda_pool_reserved_bytes={driver_reserved} \
+             cuda_pool_used_bytes={driver_used} mem_available_bytes={available:?} \
+             rss_anon_bytes={rss_anon} rss_shmem_bytes={rss_shmem}",
+            self.gpu.tp_rank(), self.pool.cached_bytes(), self.prefix_pool.bytes(),
+            self.prefix_pool.len(), self.prefix_pool.cap_bytes(),
+        );
     }
 
     /// PREHARD1 [ISSUES 104]: count over-cap arrivals since the last sample. The trunk scheduler

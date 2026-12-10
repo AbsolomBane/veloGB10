@@ -549,6 +549,7 @@ impl BatchScheduler {
                     }
                 }
                 self.free_slots.push(lane.phys);
+                self.trace_q4_prefill_mem("finish", Some(lane.phys), lane.pos);
                 let reason = if lane.generated >= lane.max_new { "length" } else { "stop" };
                 let _ = lane.tx.send(TokEvent::Finish { reason: reason.to_string() });
                 // PLAN/25 Phase 0: close the serving dump job (no-op when none is open; in bench
