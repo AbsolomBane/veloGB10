@@ -183,6 +183,7 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --prefix-pool-gb <N>               prefix pool (EXL3 server): when a new conversation takes over a lane, copy the old conversation's prompt state (the rows its prompt uses plus the recurrent state) into a pool in GPU memory shared by all lanes; a later prompt that starts with a kept prompt (the same prompt again, the next turn of that conversation, a longer prompt built on it) is restored from it with one memory copy instead of being read again. Up to N GiB per machine, cost-weighted eviction (ascending depth; shallower entrants never displace deeper ones); a copy never takes the machine below --prefix-pool-floor-gb of free memory (it shifts older entries out first, else it is not kept). Text and image prompts; prompts under 256 tokens are not kept. Default 32; 0 = off (each lane keeps only its own last prompt, as before). Needs --prefix-cache on. Under TP every machine keeps its own share and the machines agree on every copy  [32]
     --prefix-pool-sys <on|off>         prefix pool (EXL3 server): on a fresh prompt that begins with a multi-message prefix (e.g. a system + tool catalogue ending at the first stop/message-end token, >= 256 tokens) not yet in the pool, capture that prefix boundary into the shared prefix pool so later sessions sharing the same system/tool prompt skip re-prefilling it. Default on; off disables the boundary split  [on]
     --prefix-tail-ckpt <0|1|2>         tail (message-boundary) prefix checkpoints (tunable prefix.tail_ckpt override; owner default 1)  [1]
+    --qsa-adindex <auto|on|off>        NVFP4 fused streaming Top-K with 16-query ADIndex groups. Changes prefill block selection. auto engages above 2048 pooled blocks, on engages when visible blocks exceed the selection budget, off keeps legacy scoring  [off]
     --turn-resume <on|off>             EXL3 server: keep a second recurrent state per lane next to the prompt-end snapshot - the lane's state with the last reply already read in the form the next request sends it back (the answer without its reasoning, its tool calls, the closing tokens; filled by --next-turn-prefill) - and resume a follow-up from whichever kept state its prompt starts with deepest. A prompt that leaves the kept state early (an edited reply, a branch, another conversation) resumes exactly as without this flag. OUTPUT-CHANGING like every prefix-cache resume (a different chunk grid). Costs one recurrent state per lane of device memory (one boot line says how much); no room = off with one line, never a refusal. Needs --prefix-cache on; TP=1 only in this build (under TP it stays off with one line). Default off  [off]
     --wp16-off                         WP16 prefix-cache checkpoint escape  [off]
 
@@ -516,7 +517,10 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --prefill-bf16-binv <on|off>       NVFP4 bf16 prefill batch-invariance path  [on]
     --prefill-scalar                   scalar prefill path  [off]
     --q4-dense-attn                    NVFP4 q4 dense attention  [off]
+    --q4-prefill-reuse-residual <on|off>
+                                       Reuse exact-size Qwen4 NVFP4 prefill residuals from the scratch pool  [off]
     --qsa-scalar                       NVFP4 scalar QSA  [off]
+    --qsa-sealkv-direct <on|off>       NVFP4 sparse SealKV prefill reads selected compressed rows directly. Avoids BF16 KV mirrors and full-prefix dequant scratch in this path. Can change prefill numerics  [off]
     --qsa-sel-v1                       NVFP4 QSA select v1  [off]
     --splitk-gemm [N]                  NVFP4 serving-GEMM split-K (bare = per-shape auto; 0 = off; N>=2 forces N, single-node only)  [off]
     --state-tap <on|off>               NVFP4 state tap  [on]
@@ -842,6 +846,7 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --probe-lane-wide-xclass           MODE (GPU, one box): --probe-lane-wide-xclass --model-dir <EXL3 pack> --prompt-ids <JSON list of prompt id lists> [--probe-lane-wide-rows S]: the wide verify of lane 0 (one segment, then inside a pass with every other prompt as a segment), with --exl3-mid-gemm off and on, against the token-by-token decode-class ground truth: per row logits rel-L2, argmax agreement, the ground truth's top-2 margin, and whether the lane's rows depend on the rest of the pass  [off] (per box)
     --probe-mid-gemm                   MODE (GPU, one box): --probe-mid-gemm --model-dir <EXL3 pack> [--probe-lane-wide-rows ..] [--probe-lane-wide-reps N]: every dense trunk matrix through --exl3-mid-gemm: bit-identity with the decode-class chain and row-independence (RESULT: MID_GEMM_EXACT | MID_GEMM_MISMATCH), then the per-pass dense time at each row count against the kept fp16 and the reconstruct arms  [off] (per box)
     --psk-xcheck                       PSK eager cross-check  [off]
+    --q4-prefill-mem-trace <on|off>    Log Qwen4 NVFP4 scratch, KV, prefix and UMA memory at serving checkpoints on each rank  [off]
     --qsa-dump                         NVFP4 QSA dumps  [off]
     --qsa-dump-layer <N>               EXL3 QSA dump layer  [unset]
     --qsa-rowdump-layer <N>            EXL3 QSA row dump layer  [unset]
