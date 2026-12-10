@@ -135,6 +135,7 @@ impl BatchScheduler {
                        GDN checkpoints per slot ({n_state_slots} state slots)");
         }
         crate::memwatch::phase(&format!("sched:pre-state slots={n_state_slots} kv_stride={kv_stride} max_batch={max_batch}"));
+        gpu.report_qsa_prefill(kv_stride);
         // S-B16: the auditor's shadow slot lives at index audit_slot in the STATE band, and KV
         // rows are addressed as base + slot*k_bytes — so the KV cache must span that slot INDEX,
         // not just max_batch. (v2/v3 bug: with kv_slots = max_batch = 1 the shadow's KV writes
