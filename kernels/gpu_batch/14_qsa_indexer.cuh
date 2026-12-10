@@ -630,10 +630,10 @@ extern "C" __global__ void gqa_attn_sel_splitk(
     const int nkv = nh_packed & 0x3FF;
     const float scale = 1.0f / sqrtf((float)hd);
     const int gqa_ratio = nh / nkv;
-    const int stride  = (int)(bs_packed & 0x7FFFF);
-    const int ns_grid = (int)((bs_packed >> 19) & 0x3F);
-    const int B       = (int)((bs_packed >> 25) & 0x3F);
-    const long long q_pitch = (bs_packed >> 31) & 0x7FFFF;
+    const int stride  = (int)(bs_packed & 0xFFFFF);
+    const int ns_grid = (int)((bs_packed >> 20) & 0x3F);
+    const int B       = (int)((bs_packed >> 26) & 0x3F);
+    const long long q_pitch = (bs_packed >> 32) & 0xFFFFF;
 
     const int blk = blockIdx.x;
     const int qh = blk / (ns_grid * B);
@@ -733,10 +733,10 @@ extern "C" __global__ void gqa_attn_sel_splitk_k8v4(
     const int nkv = nh_packed & 0x3FF;
     const float scale = 1.0f / sqrtf((float)hd);
     const int gqa_ratio = nh / nkv;
-    const int stride  = (int)(bs_packed & 0x7FFFF);
-    const int ns_grid = (int)((bs_packed >> 19) & 0x3F);
-    const int B       = (int)((bs_packed >> 25) & 0x3F);
-    const long long q_pitch = (bs_packed >> 31) & 0x7FFFF;
+    const int stride  = (int)(bs_packed & 0xFFFFF);
+    const int ns_grid = (int)((bs_packed >> 20) & 0x3F);
+    const int B       = (int)((bs_packed >> 26) & 0x3F);
+    const long long q_pitch = (bs_packed >> 32) & 0xFFFFF;
 
     const int blk = blockIdx.x;
     const int qh = blk / (ns_grid * B);

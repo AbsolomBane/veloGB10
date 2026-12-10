@@ -900,8 +900,8 @@ __device__ __forceinline__ void gqa_splitk_sealkv_impl(
     const int nkv = nh_packed & 0x3FF;
     const float scale = 1.0f / sqrtf((float)hd);
     const int gqa_ratio = nh / nkv;
-    const int ns_grid = (int)((bs_packed >> 19) & 0x3F);
-    const int B       = (int)((bs_packed >> 25) & 0x3F);
+    const int ns_grid = (int)((bs_packed >> 20) & 0x3F);
+    const int B       = (int)((bs_packed >> 26) & 0x3F);
 
     const int blk = blockIdx.x;
     const int qh  = blk / (ns_grid * B);
@@ -1013,8 +1013,8 @@ __device__ __forceinline__ void gqa_splitk_sealkv_gq_impl(
     const int nkv = nh_packed & 0x3FF;
     const float scale = 1.0f / sqrtf((float)hd);
     const int gqa_ratio = nh / nkv;
-    const int ns_grid = (int)((bs_packed >> 19) & 0x3F);
-    const int B       = (int)((bs_packed >> 25) & 0x3F);
+    const int ns_grid = (int)((bs_packed >> 20) & 0x3F);
+    const int B       = (int)((bs_packed >> 26) & 0x3F);
 
     const int blk   = blockIdx.x;
     const int kvh   = blk / (ns_grid * B);
