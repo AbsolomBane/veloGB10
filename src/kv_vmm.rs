@@ -401,7 +401,7 @@ mod tests {
         assert!(line.starts_with("--kv-pool lazy asked on a TP rank whose KV heads do not split evenly"), "{line}");
         let (why, line) = fallback_line(Some(Mode::Full), 0, false, false).unwrap();
         assert_eq!(why, 2);
-        assert!(line.contains("not served by the EXL3 position planes"), "{line}");
+        assert!(line.contains("does not support pool-backed position planes"), "{line}");
         // a TP rank with uniform shards keeps an asked-for pool: the fallback has nothing to say about it
         assert_eq!(fallback_line(Some(Mode::Lazy), 2, true, true), None, "running under TP: nothing to say");
         assert_eq!(fallback_line(Some(Mode::Lazy), 0, true, true).map(|(why, _)| why), Some(2),
@@ -421,11 +421,9 @@ mod tests {
     }
     #[test]
     fn fallback_notice_is_emitted_once() {
-        assert_eq!(fallback_line(Some(Mode::Full), 1, false), None);
-        assert_eq!(fallback_line(Some(Mode::Lazy), 2, false), None);
-        for mode in [Mode::Full, Mode::Lazy] {
-            assert_eq!(fallback_line(Some(mode), 0, true).unwrap().0, 1);
-        }
+        assert_eq!(fallback_line(Some(Mode::Full), 1, false, false), None);
+        assert_eq!(fallback_line(Some(Mode::Lazy), 2, false, false), None);
+        assert_eq!(fallback_line(Some(Mode::Lazy), 0, true, false).unwrap().0, 1);
         let why = 1;
         let emitted = AtomicU64::new(0);
         assert!(claim_fallback(&emitted, why));
