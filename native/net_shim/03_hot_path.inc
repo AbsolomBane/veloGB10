@@ -314,6 +314,7 @@ static int post_range_nway(NetCtx* c, uint64_t e) {
     struct ibv_send_wr* bad = NULL;
     int rc = ibv_post_send(pl->qp, &wr[0], &bad);
     if (rc) { LOGE("post_send(nway) rc=%d (%s)", rc, strerror(rc)); tp_set_abort(c, 3); return -1; }
+    __atomic_store_n(&c->peer_last_posted[p], e, __ATOMIC_RELEASE);   // review M2
     c->posted_epochs++;
     if (c->ts_on) { uint64_t t = now_ns(); stamp(c, e, TP_CTS_POSTED, t); }
     // R9 DIAGNOSTIC: checksum the EXACT bytes handed to the NIC for this epoch (post returns after
@@ -448,6 +449,7 @@ static int post_range_oneshot(NetCtx* c, uint64_t e) {
             rc = ibv_post_send(pl->qp, &wr[0], &bad);
         }
         if (rc) { LOGE("post_send(oneshot,p%d) rc=%d (%s)", p, rc, strerror(rc)); tp_set_abort(c, 3); return -1; }
+        __atomic_store_n(&c->peer_last_posted[p], e, __ATOMIC_RELEASE);   // review M2
         tp_diag_log_send(c, e, p, sptr, len);
     }
     c->posted_epochs++;
@@ -457,14 +459,11 @@ static int post_range_oneshot(NetCtx* c, uint64_t e) {
 
 // N-way non-blocking send CQ drain. Decode the peer and epoch from each CQE and publish
 // retirement to `tx_retired[p]` so the reuse gate can check the previous slot owner.
-static int drain_cq_nway(NetCtx* c) {
-    struct ibv_wc wc[32];
-    // TP-MESH: every device's send CQ (one device = exactly the old single ibv_poll_cq). A peer's CQEs
-    // come only from its own device's CQ, in per-QP order, so the per-peer `hi[p]` maxima below and the
-    // TP_XCHG_WR_ID count are the same whether the batch came from one CQ or from several.
-    int poll_error;
-    int n = poll_send_cqs(c, 32, wc, &poll_error);
-    if (n == 0 && !poll_error) return 0;
+// Apply one batch of N-way send CQEs (from one CQ or from several — a peer's CQEs only ever come from its own
+// device's CQ, in per-QP order): attribute each to its peer, publish per-peer `tx_retired[p]`, count the control-send
+// CQEs into xchg_send_seq, and raise the diagnostic high-water mark `retired_epochs` (monotone, review M2 — it is
+// NOT a quiescence proof across QPs; see nway_quiescent_epoch). Returns n, or -1 (abort set) on a failed CQE.
+static int nway_apply_send_cqes(NetCtx* c, const struct ibv_wc* wc, int n) {
     uint64_t hi[TP_NWAY_MAX_WORLD];
     memset(hi, 0, sizeof(hi));
     for (int i = 0; i < n; i++) {
@@ -497,10 +496,38 @@ static int drain_cq_nway(NetCtx* c) {
             if (hi[p] > global_hi) global_hi = hi[p];
         }
     }
-    if (global_hi) {
+    if (global_hi > c->retired_epochs) {   // review M2: monotone (a later batch of only an older epoch never lowers it)
         c->retired_epochs = global_hi;
         if (c->ts_on) stamp(c, global_hi, TP_CTS_CQE, now_ns());
     }
+    return n;
+}
+
+// Review M2: the highest epoch q such that EVERY send posted through q has completed on EVERY peer QP — the
+// quiescence proof drain_sends and the S=4 flush need. A peer p whose tx_retired[p] trails the last epoch posted
+// on its QP caps q at tx_retired[p]; a peer that is caught up (or never posted) does not. world == 2: the single
+// QP's retired_epochs, exactly as before.
+static uint64_t nway_quiescent_epoch(NetCtx* c) {
+    if (c->world == 2) return c->retired_epochs;
+    uint64_t q = __atomic_load_n(&c->posted_epochs, __ATOMIC_ACQUIRE);
+    for (int p = 0; p < c->world; p++) {
+        if (p == c->rank || !c->peers || !c->peers[p].valid) continue;
+        const uint64_t last = __atomic_load_n(&c->peer_last_posted[p], __ATOMIC_ACQUIRE);
+        const uint64_t ret  = __atomic_load_n(tx_retired_flagp(c, p), __ATOMIC_ACQUIRE);
+        if (ret < last && ret < q) q = ret;
+    }
+    return q;
+}
+unsigned long long net_quiescent_epoch(NetCtx* c) { return c ? nway_quiescent_epoch(c) : 0; }
+
+// N-way non-blocking send CQ drain: poll every device's send CQ, apply the batch, then abort on a poll error
+// (the CQEs already dequeued are applied first, so no credit or control-send count is lost).
+static int drain_cq_nway(NetCtx* c) {
+    struct ibv_wc wc[32];
+    int poll_error;
+    int n = poll_send_cqs(c, 32, wc, &poll_error);
+    if (n == 0 && !poll_error) return 0;
+    if (nway_apply_send_cqes(c, wc, n) < 0) return -1;
     if (poll_error) {
         tp_set_abort(c, 4);
         return -1;
@@ -992,7 +1019,9 @@ static void net_proxy_loop_nway(NetCtx* c, int core) {
         {
             uint64_t fl = __atomic_load_n(&c->flush_req, __ATOMIC_ACQUIRE);
             if (fl && !c->cq_hold) {
-                if (c->retired_epochs >= fl || !c->oneshot_uniform) {
+                // review M2: every peer QP must have retired its own sends through fl — the cross-QP maximum can be
+                // reached by one fast QP while another still holds unsignaled sends that only this fence retires.
+                if (nway_quiescent_epoch(c) >= fl || !c->oneshot_uniform) {
                     __atomic_store_n(&c->flush_req, 0, __ATOMIC_RELEASE);
                 } else if (c->posted_epochs >= fl) {
                     uint64_t zero = 0;
@@ -1022,6 +1051,7 @@ static void net_proxy_loop_nway(NetCtx* c, int core) {
                         }
                         if (rc) { LOGE("nway flush_fence p=%d rc=%d (%s)", p, rc, strerror(rc)); tp_set_abort(c, 3); ok = 0; break; }
                         c->qp_posted[p] = 0;
+                        __atomic_store_n(&c->peer_last_posted[p], c->posted_epochs, __ATOMIC_RELEASE);   // the fence's tag epoch
                     }
                     if (!ok) break;
                     __atomic_store_n(&c->flush_req, 0, __ATOMIC_RELEASE);
@@ -1279,3 +1309,36 @@ int net_flush(NetCtx* c) {
     }
 }
 
+// ---------------------------------------------------------------- review M2: CPU test hooks (no RDMA, no CUDA)
+// A heap-only N-way ctx (flags region in a calloc'd buffer, peers marked valid, no device) so unit tests can drive
+// the CQE bookkeeping and the quiescence rule with chosen completion orders — e.g. one QP's completions delayed.
+NetCtx* net_test_nway_ctx(int world, int rank) {
+    if (world < 3 || world > TP_NWAY_MAX_WORLD || rank < 0 || rank >= world) return NULL;
+    NetCtx* c = (NetCtx*)calloc(1, sizeof(NetCtx));
+    if (!c) return NULL;
+    c->world = world; c->rank = rank; c->rounds = 0;
+    if ((world & (world - 1)) == 0) while ((1 << c->rounds) < world) c->rounds++;
+    c->oneshot_uniform = c->rounds == 0;
+    c->nway_flags_off = 0;
+    c->hbuf = calloc(1, TP_NWAY_FLAGS_BYTES);
+    c->peers = (PeerLink*)calloc((size_t)world, sizeof(PeerLink));
+    if (!c->hbuf || !c->peers) { free(c->hbuf); free(c->peers); free(c); return NULL; }
+    for (int p = 0; p < world; p++) c->peers[p].valid = (p != rank);
+    return c;
+}
+// Record that epoch e was posted on peer p's QP (what post_range_* does after a successful post).
+void net_test_mark_posted(NetCtx* c, int p, uint64_t e) {
+    __atomic_store_n(&c->peer_last_posted[p], e, __ATOMIC_RELEASE);
+    if (e > c->posted_epochs) c->posted_epochs = e;
+}
+// Deliver successful send CQEs with these wr_ids (a one-shot tag via net_test_oneshot_tag, or TP_XCHG_WR_ID).
+int net_test_apply_send_wr_ids(NetCtx* c, const uint64_t* wr_ids, int n) {
+    struct ibv_wc wc[64];
+    if (n < 0 || n > 64) return -1;
+    memset(wc, 0, sizeof(wc));
+    for (int i = 0; i < n; i++) { wc[i].status = IBV_WC_SUCCESS; wc[i].wr_id = wr_ids[i]; }
+    return nway_apply_send_cqes(c, wc, n);
+}
+uint64_t net_test_oneshot_tag(uint64_t e, int p) { return TP_ONESHOT_TAG(e, p); }
+uint64_t net_test_retired_hwm(NetCtx* c) { return c->retired_epochs; }
+void net_test_free(NetCtx* c) { if (!c) return; free(c->hbuf); free(c->peers); free(c); }

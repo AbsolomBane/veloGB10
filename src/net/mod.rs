@@ -39,6 +39,8 @@ extern "C" {
     fn net_init_mesh(rank: c_int, world: c_int, peer_ips: *const *const c_char, peer_devs: *const *const c_char,
                      peer_gids: *const c_int, n_peers: c_int, tcp_port: c_int,
                      fp32_capacity_bytes: c_int, payload_bytes: c_int) -> *mut NetCtx;
+    /// Review M2: the highest epoch through which EVERY peer QP has retired its own sends (world 2: retired_epochs).
+    fn net_quiescent_epoch(c: *mut NetCtx) -> u64;
     fn net_set_payload(c: *mut NetCtx, payload_bytes: c_int, fp32: c_int) -> c_int;
     /// TP-4F2: the NEXT net_init (world 4) builds a uniform one-shot ctx (consumed by that init).
     fn net_set_oneshot_uniform_once(on: c_int);
@@ -638,8 +640,10 @@ pub fn drain_sends(timeout: std::time::Duration) -> anyhow::Result<()> {
     let mut flushed = false;
     loop {
         let e = unsafe { net_device_epoch(c) };
-        let (mut p, mut r) = (0u64, 0u64);
-        unsafe { net_counters(c, &mut p, &mut r, std::ptr::null_mut(), std::ptr::null_mut()) };
+        let (mut p, mut _hwm) = (0u64, 0u64);
+        unsafe { net_counters(c, &mut p, &mut _hwm, std::ptr::null_mut(), std::ptr::null_mut()) };
+        // review M2: quiescence per peer QP, not the cross-QP retired high-water mark (world 2: identical)
+        let r = unsafe { net_quiescent_epoch(c) };
         if p >= e && r >= e { return Ok(()); }
         if p >= e && r < e && !flushed {
             unsafe { net_request_flush(c, e) };
@@ -1063,3 +1067,65 @@ pub fn clear_head_liveness() {
 
 #[cfg(test)]
 mod nway_liveness_tests;
+
+#[cfg(test)]
+mod quiescence_tests {
+    //! Review M2: with several peer QPs (one per device under --tp-fabric mesh, or one per peer on any world > 2),
+    //! a fast QP's completion must not read as "every send retired" while another QP still has sends outstanding.
+    use super::NetCtx;
+    use std::os::raw::c_int;
+
+    extern "C" {
+        fn net_test_nway_ctx(world: c_int, rank: c_int) -> *mut NetCtx;
+        fn net_test_mark_posted(c: *mut NetCtx, p: c_int, e: u64);
+        fn net_test_apply_send_wr_ids(c: *mut NetCtx, wr_ids: *const u64, n: c_int) -> c_int;
+        fn net_test_oneshot_tag(e: u64, p: c_int) -> u64;
+        fn net_test_retired_hwm(c: *mut NetCtx) -> u64;
+        fn net_test_free(c: *mut NetCtx);
+        fn net_quiescent_epoch(c: *mut NetCtx) -> u64;
+    }
+
+    fn cqes(c: *mut NetCtx, ids: &[u64]) { assert_eq!(unsafe { net_test_apply_send_wr_ids(c, ids.as_ptr(), ids.len() as c_int) }, ids.len() as c_int); }
+    fn tag(e: u64, p: i32) -> u64 { unsafe { net_test_oneshot_tag(e, p) } }
+
+    #[test]
+    fn a_delayed_second_qp_holds_quiescence() {
+        unsafe {
+            // TP=3 rank 0 (one-shot: every epoch goes to both peers, S=4 signaling), epochs 1..8 posted to 1 and 2
+            let c = net_test_nway_ctx(3, 0);
+            assert!(!c.is_null());
+            for e in 1..=8 { net_test_mark_posted(c, 1, e); net_test_mark_posted(c, 2, e); }
+            // peer 1's QP is fast: its signaled sends at 4 and 8 complete first; peer 2's QP has completed nothing yet
+            cqes(c, &[tag(4, 1), tag(8, 1)]);
+            assert_eq!(net_test_retired_hwm(c), 8, "the cross-QP high-water mark already reads 8 (the old drain's proof)");
+            assert_eq!(net_quiescent_epoch(c), 0, "peer 2 has epochs 1..8 in flight: not quiescent at all");
+            // a later batch carrying only the slow QP's OLDER epoch: the high-water mark must not move backwards
+            // (the old scalar dropped to 4 here), and quiescence advances only as far as peer 2 actually retired
+            cqes(c, &[tag(4, 2)]);
+            assert_eq!(net_test_retired_hwm(c), 8);
+            assert_eq!(net_quiescent_epoch(c), 4, "peer 2 still has epochs 5..8 in flight: not quiescent through 8");
+            // the delayed QP catches up -> quiescent through 8
+            cqes(c, &[tag(8, 2)]);
+            assert_eq!(net_quiescent_epoch(c), 8);
+            // a control-send CQE (TP_XCHG_WR_ID) moves neither
+            cqes(c, &[u64::MAX]);
+            assert_eq!(net_quiescent_epoch(c), 8);
+            net_test_free(c);
+        }
+    }
+
+    #[test]
+    fn a_peer_that_never_posted_does_not_block_and_partner_only_posts_count_per_peer() {
+        unsafe {
+            // TP=4 rank 0: epoch 1 went to peer 1 only, epoch 2 to peer 2 only (tree-style partners); peer 3 untouched
+            let c = net_test_nway_ctx(4, 0);
+            net_test_mark_posted(c, 1, 1);
+            net_test_mark_posted(c, 2, 2);
+            cqes(c, &[tag(2, 2)]);
+            assert_eq!(net_quiescent_epoch(c), 0, "peer 1's epoch 1 is still outstanding");
+            cqes(c, &[tag(1, 1)]);
+            assert_eq!(net_quiescent_epoch(c), 2, "both posted QPs retired; the idle peer 3 does not block");
+            net_test_free(c);
+        }
+    }
+}

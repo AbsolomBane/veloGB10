@@ -251,6 +251,10 @@ typedef struct NetCtx {
     int       tail_drill;            // GB10_TP_TAIL_DRILL: invert commit/payload order every 4096th epoch
     uint64_t  posted_epochs, retired_epochs, released_epochs;
     uint64_t  qp_posted[TP_NWAY_MAX_WORLD];  // Phase 1C: per-QP post counter for S=4 signaling on oneshot_uniform
+    // review M2 (world > 2): the last epoch posted on each peer's QP (proxy writes, drain readers load). Quiescence
+    // through epoch e = every peer's tx_retired has reached its own last posted epoch (nway_quiescent_epoch) —
+    // never the cross-QP maximum retired_epochs, which one fast QP can push past a slow QP's outstanding sends.
+    uint64_t  peer_last_posted[TP_NWAY_MAX_WORLD];
     uint64_t  flush_req;                     // Phase 1C S=4 drain: target epoch needing a signaled CQE fence
     uint64_t  agree_last;            // last lockstep token shipped
     int       last_posted_peer;      // last QP's peer rank (world>2 self-clocking of the reuse gate)
