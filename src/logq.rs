@@ -1018,7 +1018,7 @@ mod h5_direct_print_baseline_tests {
         ("src/self_update.rs", 23), // SELFUPD: updater is an offline-exit path (no serving), direct prints intended
             // NAIVE history of src/main.rs: +33, the --probe-naive-* dispatches' NAIVE_*_FAIL exit-path lines, their usage expect()s' siblings, and the head/node Naive TP boot lines (probe/boot classes)
             // Conscious updates, not conversion misses.
-        ("src/tp.rs", 15), // TP-MESH: +2 — the `--rdma-dev` + `--tp-fabric mesh` FATAL (eprintln! then exit(2), like the ambiguous-pair FATAL) and the mesh-topology-already-installed WARNING (mirrors set_topology's)
+        ("src/tp.rs", 16), // TP-MESH: +3 — the `--rdma-dev` + `--tp-fabric mesh` FATAL and the no-rail-1 mesh FATAL (eprintln! then exit(2), like the ambiguous-pair FATAL) and the mesh-topology-already-installed WARNING (mirrors set_topology's)
             ("src/tp_bench/mod.rs", 37), // SPLIT1: the former tp_bench.rs row (75) now spans these three files
             ("src/tp_bench/nway.rs", 28),
             ("src/tp_bench/reduce_w4.rs", 10),

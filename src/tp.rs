@@ -623,17 +623,24 @@ pub fn rdma_devs() -> &'static Vec<String> {
                 return v;
             }
         }
-        match detect_rdma_rails(std::path::Path::new("/sys/class/infiniband")) {
-            RailPick::Ambiguous(groups) if mesh => {
-                // TP-MESH: two cabled pairs is the triangle's normal state. The world>2 links bind each peer on
-                // the device its subnet names (mesh_peer_links); this pair only names the rails (rail 1 = the
-                // first entry, rail 2 = the second) for logs and the world-2 / bulk fallbacks.
-                crate::reprintln!("[tp] RDMA devices {} (--tp-fabric mesh: {} active port pairs [{}]; every TP>2 link picks \
-                                   each peer's device by subnet)",
-                                  groups[0].join(","), groups.len(),
-                                  groups.iter().map(|g| g.join(",")).collect::<Vec<_>>().join("  |  "));
-                groups[0].clone()
+        if mesh {
+            // TP-MESH (review M4/M3, 2nd pass): the rail names come from the inventory BY RAIL, never from the first
+            // active port group — a box whose rail 1 is down must not bring its main link up on rail 2 while its peers
+            // use rail 1. Rail 1 is mandatory: without it this box exits here, at startup, before any sync (this also
+            // covers an empty inventory, which would otherwise read as a legacy node at Hello).
+            match mesh_rail_representatives(local_roce_inventory()) {
+                Ok(v) => {
+                    crate::reprintln!("[tp] RDMA devices {} (--tp-fabric mesh: rail representatives; every TP>2 link binds \
+                                       each peer on its own device by subnet)", v.join(","));
+                    return v;
+                }
+                Err(e) => {
+                    eprintln!("[tp] FATAL: {e:#}");
+                    std::process::exit(2);
+                }
             }
+        }
+        match detect_rdma_rails(std::path::Path::new("/sys/class/infiniband")) {
             RailPick::One(v) => {
                 crate::reprintln!("[tp] RDMA devices {} (auto-detected: the only active RoCE port pair on this box)", v.join(","));
                 v
@@ -840,6 +847,17 @@ pub(crate) fn rail_map_at(sysfs: &std::path::Path) -> Vec<(String, u8)> {
     doms.sort();
     doms.dedup();
     all.into_iter().filter_map(|(dom, n)| Some((n, (doms.iter().position(|d| *d == dom)? + 1) as u8))).collect()
+}
+
+/// TP-MESH: the rail-1 (mandatory) and rail-2 (if any) representative devices of an inventory — what `rdma_dev()` /
+/// `rdma_dev_rail2()` name under the mesh fabric, so the main link is always rail 1.
+pub(crate) fn mesh_rail_representatives(inv: &[LocalRoce]) -> Result<Vec<String>> {
+    let r1 = inv.iter().find(|l| l.rail == 1).with_context(|| format!(
+        "--tp-fabric mesh: no active rail-1 RoCE v2 IPv4 device on this box (inventory: {}) — the mesh main link is rail 1",
+        if inv.is_empty() { "none".to_string() } else { inv.iter().map(|l| format!("{} rail {}", l.dev, l.rail)).collect::<Vec<_>>().join(", ") }))?;
+    let mut v = vec![r1.dev.clone()];
+    if let Some(r2) = inv.iter().find(|l| l.rail == 2) { v.push(r2.dev.clone()); }
+    Ok(v)
 }
 
 /// This box's RoCE inventory (resolved once, printed once).
@@ -1566,6 +1584,17 @@ mod mesh_tests {
         t[2].push(ip("10.10.2.1"));
         let e = resolve_mesh_peers(&gx10(), &t, 1, 1).unwrap_err().to_string();
         assert!(e.contains("advertises 10.10.2.1, an address of this box"), "{e}");
+    }
+
+    #[test]
+    fn mesh_main_link_is_always_rail_1() {
+        // review M4 (2nd pass): rail names come from the inventory by rail; rail 1 is mandatory
+        assert_eq!(super::mesh_rail_representatives(&gx10()).unwrap(), vec!["rocep1s0f0".to_string(), "roceP2p1s0f0".to_string()]);
+        assert_eq!(super::mesh_rail_representatives(&gx10()[1..2]).unwrap(), vec!["rocep1s0f1".to_string()]);
+        // a box with rail 1 down (only rail-2 ports active) must refuse, not bring its main link up on rail 2
+        let e = super::mesh_rail_representatives(&gx10()[2..]).unwrap_err().to_string();
+        assert!(e.contains("no active rail-1"), "{e}");
+        assert!(super::mesh_rail_representatives(&[]).unwrap_err().to_string().contains("inventory: none"));
     }
 
     #[test]

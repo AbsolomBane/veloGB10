@@ -248,6 +248,13 @@ static int drain_cq(NetCtx* c) {
 // N-way single-epoch post (world > 2): the SAME 3-WR doorbell triple, posted to partner(epoch)'s QP.
 // Returns 1 on success, -1 on abort. One epoch at a time (the round schedule sends consecutive epochs
 // to different partners).
+// Review M2 (2nd pass): publish one more posted epoch with RELEASE ordering AFTER this epoch's per-QP
+// peer_last_posted stores, so a reader that acquire-loads posted_epochs == e also sees every QP's target for e.
+// (A plain `posted_epochs++` after the release stores gives the reader no such guarantee on aarch64.)
+static inline void nway_publish_posted(NetCtx* c) {
+    __atomic_store_n(&c->posted_epochs, c->posted_epochs + 1, __ATOMIC_RELEASE);
+}
+
 static int post_range_nway(NetCtx* c, uint64_t e) {
     volatile uint64_t* len_local = (volatile uint64_t*)((char*)c->hbuf + TP_LEN_LOCAL_OFF);
     uint64_t tag = len_local[e & (TP_LEN_EPOCHS - 1)];
@@ -315,7 +322,7 @@ static int post_range_nway(NetCtx* c, uint64_t e) {
     int rc = ibv_post_send(pl->qp, &wr[0], &bad);
     if (rc) { LOGE("post_send(nway) rc=%d (%s)", rc, strerror(rc)); tp_set_abort(c, 3); return -1; }
     __atomic_store_n(&c->peer_last_posted[p], e, __ATOMIC_RELEASE);   // review M2
-    c->posted_epochs++;
+    nway_publish_posted(c);
     if (c->ts_on) { uint64_t t = now_ns(); stamp(c, e, TP_CTS_POSTED, t); }
     // R9 DIAGNOSTIC: checksum the EXACT bytes handed to the NIC for this epoch (post returns after
     // the SGE data is captured; the GPU has released this slot, so it is stable here).
@@ -452,7 +459,7 @@ static int post_range_oneshot(NetCtx* c, uint64_t e) {
         __atomic_store_n(&c->peer_last_posted[p], e, __ATOMIC_RELEASE);   // review M2
         tp_diag_log_send(c, e, p, sptr, len);
     }
-    c->posted_epochs++;
+    nway_publish_posted(c);
     if (c->ts_on) { uint64_t t = now_ns(); stamp(c, e, TP_CTS_POSTED, t); }
     return 1;
 }
@@ -507,9 +514,9 @@ static int nway_apply_send_cqes(NetCtx* c, const struct ibv_wc* wc, int n) {
 // quiescence proof drain_sends and the S=4 flush need. A peer p whose tx_retired[p] trails the last epoch posted
 // on its QP caps q at tx_retired[p]; a peer that is caught up (or never posted) does not. world == 2: the single
 // QP's retired_epochs, exactly as before.
-static uint64_t nway_quiescent_epoch(NetCtx* c) {
+static uint64_t nway_quiescent_at(NetCtx* c, uint64_t posted) {
     if (c->world == 2) return c->retired_epochs;
-    uint64_t q = __atomic_load_n(&c->posted_epochs, __ATOMIC_ACQUIRE);
+    uint64_t q = posted;
     for (int p = 0; p < c->world; p++) {
         if (p == c->rank || !c->peers || !c->peers[p].valid) continue;
         const uint64_t last = __atomic_load_n(&c->peer_last_posted[p], __ATOMIC_ACQUIRE);
@@ -518,7 +525,18 @@ static uint64_t nway_quiescent_epoch(NetCtx* c) {
     }
     return q;
 }
+static uint64_t nway_quiescent_epoch(NetCtx* c) {
+    return nway_quiescent_at(c, c->world == 2 ? c->posted_epochs : __atomic_load_n(&c->posted_epochs, __ATOMIC_ACQUIRE));
+}
 unsigned long long net_quiescent_epoch(NetCtx* c) { return c ? nway_quiescent_epoch(c) : 0; }
+// Review M2 (2nd pass): ONE synchronized snapshot for drain_sends — the posted epoch (acquire, pairing with
+// nway_publish_posted's release, so every per-QP target of those epochs is visible) and the quiescence computed
+// against that same snapshot. world == 2: the plain counters, exactly as net_counters reports them.
+void net_drain_counters(NetCtx* c, unsigned long long* posted, unsigned long long* quiescent) {
+    const uint64_t p = (c->world == 2) ? c->posted_epochs : __atomic_load_n(&c->posted_epochs, __ATOMIC_ACQUIRE);
+    if (posted) *posted = p;
+    if (quiescent) *quiescent = nway_quiescent_at(c, p);
+}
 
 // N-way non-blocking send CQ drain: poll every device's send CQ, apply the batch, then abort on a poll error
 // (the CQEs already dequeued are applied first, so no credit or control-send count is lost).
@@ -1339,6 +1357,12 @@ int net_test_apply_send_wr_ids(NetCtx* c, const uint64_t* wr_ids, int n) {
     for (int i = 0; i < n; i++) { wc[i].status = IBV_WC_SUCCESS; wc[i].wr_id = wr_ids[i]; }
     return nway_apply_send_cqes(c, wc, n);
 }
+// Post epoch e on every peer QP the way post_range_oneshot does: per-QP targets first, then the release publish.
+void net_test_post_all(NetCtx* c, uint64_t e) {
+    for (int p = 0; p < c->world; p++) if (p != c->rank) __atomic_store_n(&c->peer_last_posted[p], e, __ATOMIC_RELEASE);
+    nway_publish_posted(c);
+}
+uint64_t net_test_last_posted(NetCtx* c, int p) { return __atomic_load_n(&c->peer_last_posted[p], __ATOMIC_ACQUIRE); }
 uint64_t net_test_oneshot_tag(uint64_t e, int p) { return TP_ONESHOT_TAG(e, p); }
 uint64_t net_test_retired_hwm(NetCtx* c) { return c->retired_epochs; }
 void net_test_free(NetCtx* c) { if (!c) return; free(c->hbuf); free(c->peers); free(c); }

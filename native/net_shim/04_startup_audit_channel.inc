@@ -21,6 +21,12 @@
 //      placement proof for the bytes before it. Callers keep the last 2 words of every frame clear
 //      (the "2 words headroom" in broadcast_prompt's FRAME_I32); --net-test pads its slot by 8.
 int net_exchange(NetCtx* c, int nbytes) {
+    // Review M6 (2nd pass): this is the PAIRWISE channel. At world > 2 the control QP pairs rank 0 with rank 1
+    // only (rank 2 would send to rank 0, which never answers it): use net_exchange_one / net_exchange_all_peers.
+    if (c->world > 2) {
+        LOGE("net_exchange is the world-2 pairwise channel; world %d must use net_exchange_one / net_exchange_all_peers", c->world);
+        return -1;
+    }
     if (nbytes < 16 || (size_t)nbytes > c->slot_stride - TP_TAIL_BYTES) {
         LOGE("exchange nbytes %d out of range (slot capacity %u)", nbytes, c->slot_stride - TP_TAIL_BYTES);
         return -1;
@@ -31,9 +37,6 @@ int net_exchange(NetCtx* c, int nbytes) {
     *(uint64_t*)((char*)net_send_hptr(c) + nbytes - TP_TAIL_BYTES) = g;
 
     __atomic_store_n(&c->xchg_send_done, 0, __ATOMIC_RELEASE);
-    // review M6: at world > 2 the running proxy's drain_cq_nway signals control-send CQEs through the monotone
-    // xchg_send_seq (not xchg_send_done) — snapshot it before the post, as exchange_one does.
-    const uint64_t send_seq_before = __atomic_load_n(&c->xchg_send_seq, __ATOMIC_ACQUIRE);
     if (c->world == 2 && c->qpx) {
         if (__atomic_load_n(&c->proxy_running, __ATOMIC_ACQUIRE)) {
             // Phase 1C: route send through proxy thread so IBV_THREAD_DOMAIN stays single-threaded!
@@ -79,8 +82,6 @@ int net_exchange(NetCtx* c, int nbytes) {
         if (r==0){
             // The proxy may have retired our send CQE (shared cq_send) — accept its handoff.
             if (!got_send && __atomic_load_n(&c->xchg_send_done, __ATOMIC_ACQUIRE)) got_send = 1;
-            if (!got_send && c->world > 2 && __atomic_load_n(&c->proxy_running, __ATOMIC_ACQUIRE)
-                && __atomic_load_n(&c->xchg_send_seq, __ATOMIC_ACQUIRE) > send_seq_before) got_send = 1;   // review M6
             if (got_send && got_recv) break;
             if (c->aborted) return -2;
             uint64_t dt = now_ns() - t0;
@@ -90,13 +91,10 @@ int net_exchange(NetCtx* c, int nbytes) {
             // and keep waiting; a dead peer fails twice and we abort LOUDLY (clean exit/re-arm).
             if (dt >= TP_LIVE_PROBE_NS && now_ns() - last_probe >= TP_LIVE_PROBE_NS) {
                 last_probe = now_ns();
-                // review M6: at world > 2 the control peer's address lives in its PeerLink, not c->peer_ip
-                const int ctl = (c->world == 2) ? -1 : control_peer_rank(c);
-                const char* pip = (ctl < 0) ? c->peer_ip : c->peers[ctl].peer_ip;
-                if (pip[0] && !((ctl < 0) ? peer_alive(c) : peer_alive_at(c, ctl))) {
+                if (c->peer_ip[0] && !peer_alive(c)) {
                     LOGE("exchange: peer %s unreachable on liveness port %d after %llus of silence"
                          " — peer is DEAD; aborting (code 10)",
-                         pip, c->liveness_port, (unsigned long long)(dt / 1000000000ull));
+                         c->peer_ip, c->liveness_port, (unsigned long long)(dt / 1000000000ull));
                     tp_set_abort(c, 10);
                     return -3;
                 }

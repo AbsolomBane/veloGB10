@@ -41,6 +41,8 @@ extern "C" {
                      fp32_capacity_bytes: c_int, payload_bytes: c_int) -> *mut NetCtx;
     /// Review M2: the highest epoch through which EVERY peer QP has retired its own sends (world 2: retired_epochs).
     fn net_quiescent_epoch(c: *mut NetCtx) -> u64;
+    /// Review M2 (2nd pass): one synchronized (posted, quiescent) snapshot for the drain.
+    fn net_drain_counters(c: *mut NetCtx, posted: *mut u64, quiescent: *mut u64);
     fn net_set_payload(c: *mut NetCtx, payload_bytes: c_int, fp32: c_int) -> c_int;
     /// TP-4F2: the NEXT net_init (world 4) builds a uniform one-shot ctx (consumed by that init).
     fn net_set_oneshot_uniform_once(on: c_int);
@@ -640,10 +642,10 @@ pub fn drain_sends(timeout: std::time::Duration) -> anyhow::Result<()> {
     let mut flushed = false;
     loop {
         let e = unsafe { net_device_epoch(c) };
-        let (mut p, mut _hwm) = (0u64, 0u64);
-        unsafe { net_counters(c, &mut p, &mut _hwm, std::ptr::null_mut(), std::ptr::null_mut()) };
-        // review M2: quiescence per peer QP, not the cross-QP retired high-water mark (world 2: identical)
-        let r = unsafe { net_quiescent_epoch(c) };
+        // review M2: quiescence per peer QP, not the cross-QP retired high-water mark, read in ONE synchronized
+        // snapshot with the posted epoch it was computed against (world 2: the plain counters, as before)
+        let (mut p, mut r) = (0u64, 0u64);
+        unsafe { net_drain_counters(c, &mut p, &mut r) };
         if p >= e && r >= e { return Ok(()); }
         if p >= e && r < e && !flushed {
             unsafe { net_request_flush(c, e) };
@@ -1081,6 +1083,9 @@ mod quiescence_tests {
         fn net_test_apply_send_wr_ids(c: *mut NetCtx, wr_ids: *const u64, n: c_int) -> c_int;
         fn net_test_oneshot_tag(e: u64, p: c_int) -> u64;
         fn net_test_retired_hwm(c: *mut NetCtx) -> u64;
+        fn net_test_post_all(c: *mut NetCtx, e: u64);
+        fn net_test_last_posted(c: *mut NetCtx, p: c_int) -> u64;
+        fn net_drain_counters(c: *mut NetCtx, posted: *mut u64, quiescent: *mut u64);
         fn net_test_free(c: *mut NetCtx);
         fn net_quiescent_epoch(c: *mut NetCtx) -> u64;
     }
@@ -1112,6 +1117,36 @@ mod quiescence_tests {
             assert_eq!(net_quiescent_epoch(c), 8);
             net_test_free(c);
         }
+    }
+
+    #[test]
+    fn a_reader_that_sees_posted_e_sees_every_qp_target_of_e() {
+        // review M2 (2nd pass): the proxy publishes posted_epochs with RELEASE after the per-QP targets; a drain
+        // that acquire-reads posted == P must see every peer's last-posted >= P (else it could count a peer whose
+        // epoch-P send is in flight as caught up). Producer and reader race on two threads (aarch64: weak ordering).
+        struct Ctx(*mut NetCtx);
+        unsafe impl Send for Ctx {}
+        unsafe impl Sync for Ctx {}
+        let c = std::sync::Arc::new(Ctx(unsafe { net_test_nway_ctx(3, 0) }));
+        assert!(!c.0.is_null());
+        const N: u64 = 2_000_000;
+        let w = c.clone();
+        let producer = std::thread::spawn(move || { for e in 1..=N { unsafe { net_test_post_all(w.0, e) } } });
+        let mut seen = 0u64;
+        loop {
+            let (mut p, mut q) = (0u64, 0u64);
+            unsafe { net_drain_counters(c.0, &mut p, &mut q) };
+            for peer in 1..3 {
+                let l = unsafe { net_test_last_posted(c.0, peer) };
+                assert!(l >= p, "posted {p} visible but peer {peer}'s target only {l}");
+            }
+            assert!(p == 0 || q < p, "nothing completed, yet quiescent {q} for posted {p}");
+            seen = seen.max(p);
+            if p == N { break; }
+        }
+        producer.join().unwrap();
+        assert_eq!(seen, N);
+        unsafe { net_test_free(c.0) };
     }
 
     #[test]
