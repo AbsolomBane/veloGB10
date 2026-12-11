@@ -86,7 +86,8 @@ impl GpuModel {
             // merged image embeddings (width == text hidden). Must run BEFORE the layer loop — and, on
             // qwen4_exp, before the hyper-connection expansion (inside embed_batch_resid_vision).
             let vision = state.vision_embeds.as_ref().map(|ve| (ve, state.vision_spans.as_slice()));
-            let reuse_residual = q4 && crate::opts::on(crate::opt!("q4-prefill-reuse-residual"));
+            let reuse_residual = q4
+                && crate::opts::is_on_value(&crate::opts::choice(crate::opt!("q4-prefill-reuse-residual")));
             let residual_pool = reuse_residual.then_some(&mut *pool);
             self.embed_batch_resid_vision_with_pool(prompt, vision, pos_start, residual_pool)
         } else {

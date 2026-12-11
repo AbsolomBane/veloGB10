@@ -518,7 +518,7 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --prefill-scalar                   scalar prefill path  [off]
     --q4-dense-attn                    NVFP4 q4 dense attention  [off]
     --q4-prefill-reuse-residual <on|off>
-                                       Reuse exact-size Qwen4 NVFP4 prefill residuals from the scratch pool  [off]
+                                       Reuse exact-size Qwen4 NVFP4 prefill residuals from the scratch pool  [on]
     --qsa-scalar                       NVFP4 scalar QSA  [off]
     --qsa-sealkv-direct <on|off>       NVFP4 sparse SealKV prefill reads selected compressed rows directly. Avoids BF16 KV mirrors and full-prefix dequant scratch in this path. Can change prefill numerics  [off]
     --qsa-sel-v1                       NVFP4 QSA select v1  [off]

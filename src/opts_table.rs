@@ -554,7 +554,7 @@ pub const REG: &[Opt] = &[
           help: "NVFP4 q4 dense attention" },
     Opt { flag: "q4-prefill-mem-trace", env: "", ty: Ty::Bool, def: "off", cat: Cat::Diag, scope: Scope::Spmd, vis: Vis::Adv,
           help: "Log Qwen4 NVFP4 scratch, KV, prefix and UMA memory at serving checkpoints on each rank" },
-    Opt { flag: "q4-prefill-reuse-residual", env: "", ty: Ty::Bool, def: "off", cat: Cat::Nvfp4, scope: Scope::Spmd, vis: Vis::Adv,
+    Opt { flag: "q4-prefill-reuse-residual", env: "", ty: Ty::Bool, def: "on", cat: Cat::Nvfp4, scope: Scope::Spmd, vis: Vis::Adv,
           help: "Reuse exact-size Qwen4 NVFP4 prefill residuals from the scratch pool" },
     Opt { flag: "qsa-adindex", env: "", ty: Ty::Choice(&["auto", "on", "off"]), def: "off", cat: Cat::Kv, scope: Scope::Spmd, vis: Vis::Adv,
           help: "NVFP4 fused streaming Top-K with 16-query ADIndex groups. Changes prefill block selection. auto engages above 2048 pooled blocks, on engages when visible blocks exceed the selection budget, off keeps legacy scoring" },
