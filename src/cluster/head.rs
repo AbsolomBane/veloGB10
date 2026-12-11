@@ -28,6 +28,20 @@ pub(super) fn head_hello(s: &mut TcpStream, node: &NodeInfo, mine: &str) -> Resu
             if let Err(why) = version_match(mine, &version) {
                 bail!("node {} ({}) refused by the head: {why}", node.hostname, node.addr);
             }
+            // review M3: both ends must run the same --tp-fabric; a node publishes its RoCE addresses iff it runs mesh.
+            // Refused HERE, before the manifest, with the reason sent to the node too.
+            let head_mesh = crate::tp::fabric_mesh();
+            if head_mesh == roce.is_empty() {
+                let why = if head_mesh {
+                    format!("--tp-fabric mismatch: the head runs mesh but node {} ({}) runs legacy — start the node with --tp-fabric mesh",
+                            node.hostname, node.addr)
+                } else {
+                    format!("--tp-fabric mismatch: node {} ({}) runs mesh but the head runs legacy — start the head with --tp-fabric mesh \
+                             (or drop it on the node)", node.hostname, node.addr)
+                };
+                let _ = send_msg(s, &Msg::Error { msg: why.clone() });
+                bail!("{why}");
+            }
             Ok(roce)
         }
         Msg::Error { msg } => bail!("node rejected: {msg}"),
@@ -62,6 +76,15 @@ pub(super) fn head_sync_one(node: &NodeInfo, model_id: &str, artifacts: &[Artifa
         Msg::Error { msg } => bail!("node error: {msg}"),
         _ => bail!("expected Missing"),
     }
+}
+
+/// Review M7: the mesh fabric binds world>2 links only; at --tp 2 it would still change device selection, bulk and
+/// the dual-rail agreement, so it is refused before anything happens.
+pub(super) fn mesh_world_check(world: u32) -> Result<()> {
+    if crate::tp::fabric_mesh() && world <= 2 {
+        bail!("--tp-fabric mesh is for --tp 3 or more (a switchless triangle); --tp {world} uses the legacy fabric (--rdma-dev)");
+    }
+    Ok(())
 }
 
 /// TP-MESH (`--tp-fabric mesh` on the head): the per-rank RoCE address lists — rank 0 = this box, rank i = the i-th
@@ -268,6 +291,7 @@ pub fn run_head_retain(model_dir: &Path, explicit: Option<Vec<SocketAddr>>, disc
     -> Result<(Vec<NodeInfo>, Vec<TcpStream>)>
 {
     let world = cfg.world.max(1);
+    mesh_world_check(world)?;   // review M7
     // 2026-11-07: refuse a pack the engine cannot serve BEFORE shipping it (a ModelOpt pack whose formats the FP4-Local
     // reader does not serve used to ship ~98 GB to every node before a node refused it at open).
     if crate::fp4l::pack::is_fp4l_dir(model_dir) { crate::fp4l::pack::preflight(model_dir)?; }
@@ -437,6 +461,7 @@ pub fn run_head_session(model_dir: &Path, explicit: Option<Vec<SocketAddr>>, dis
     -> Result<(Vec<NodeInfo>, Vec<TcpStream>)>
 {
     let world = cfg.world.max(1);
+    mesh_world_check(world)?;   // review M7
     crate::deprintln!("[head] {} — building manifest for {} (world {world}) ...", hostname(), model_dir.display());
     // B32: per-rank shard dirs instead of the whole-model replica — always, when the shard plan covers the model
     let ships = if crate::shard_plan::applies(model_dir, world as usize).is_some() { Some(ship_plans(model_dir, world)?) } else { None };

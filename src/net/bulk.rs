@@ -327,15 +327,16 @@ impl BulkLink {
     }
 
     /// TP-MESH: open on the local rail-1 device whose subnet holds `peer` when `--tp-fabric mesh` is on (a switchless
-    /// triangle reaches each box through its own port); otherwise (or when no single device matches) the default.
+    /// triangle reaches each box through its own port). No single matching device = an error, so the bulk
+    /// negotiation falls back to TCP instead of trying a port with no path to the peer (review m3).
+    /// Without mesh: the default device, as before.
     pub fn open_toward(peer: std::net::IpAddr) -> Result<(Self, BulkEndpoint)> {
         if crate::tp::fabric_mesh() {
-            if let std::net::IpAddr::V4(v4) = peer {
-                if let Some(dev) = crate::tp::mesh_dev_toward(v4) {
-                    let gid = crate::tp::resolve_gid_idx(&dev);
-                    return Self::open(&dev, gid);
-                }
-            }
+            let found = match peer { std::net::IpAddr::V4(v4) => crate::tp::mesh_dev_toward(v4), _ => None };
+            let Some((dev, gid)) = found else {
+                bail!("--tp-fabric mesh: no single local rail-1 RoCE device shares a subnet with {peer}");
+            };
+            return Self::open(&dev, gid);
         }
         Self::open_default()
     }

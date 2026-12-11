@@ -440,6 +440,7 @@ static NetCtx* net_init_nway(int rank, int world, const char* const* peer_ips,
     for (int i=0;i<n;i++) if(!strcmp(ibv_get_device_name(devs[i]), dev_name)) dev=devs[i];
     if (!dev){ LOGE("device %s not found", dev_name); return NULL; }
     c->ctx = ibv_open_device(dev);
+    if (!c->ctx){ LOGE("open_device %s", dev_name); return NULL; }   // review m2: never allocate on a NULL context
     c->pd  = ibv_alloc_pd(c->ctx);
     c->cq_send    = create_hot_cq(c->ctx, 512);
     c->cq_startup = ibv_create_cq(c->ctx, 256, NULL, NULL, 0);

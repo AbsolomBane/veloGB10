@@ -178,6 +178,7 @@ pub(crate) fn bench_ips(list: &[String], world: usize) -> anyhow::Result<Vec<std
     anyhow::ensure!(list.len() >= world, "--peer-ips needs {world} rank-indexed entries (got {})", list.len());
     let l = &list[..world];
     if l.iter().any(|e| e.contains('+')) {
+        anyhow::ensure!(world > 2, "--peer-ips with `ip+ip` entries (the mesh fabric) needs --world 3 or more");   // review M7
         crate::tp::set_topology_mesh(l.to_vec());
         l.iter().map(|e| crate::tp::parse_mesh_entry(e).map(|v| std::net::IpAddr::V4(v[0]))).collect()
     } else {
@@ -672,3 +673,17 @@ pub use self::reduce_w4::*;
 mod dec_world_tests;
 #[cfg(test)]
 mod w4_tests;
+
+#[cfg(test)]
+mod mesh_bench_tests {
+    #[test]
+    fn mesh_peer_lists_need_world_3() {
+        // review M7: `ip+ip` entries select the mesh fabric, which binds world>2 links only
+        let l = vec!["10.10.2.2+10.10.3.2".to_string(), "10.10.2.1+10.10.1.1".to_string()];
+        let e = super::bench_ips(&l, 2).unwrap_err().to_string();
+        assert!(e.contains("--world 3"), "{e}");
+        // plain entries stay the legacy path
+        let ips = super::bench_ips(&["10.10.2.2".to_string(), "10.10.2.1".to_string()], 2).unwrap();
+        assert_eq!(ips.len(), 2);
+    }
+}

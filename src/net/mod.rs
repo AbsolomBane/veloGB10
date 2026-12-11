@@ -783,8 +783,11 @@ impl TpLink {
         // TP-MESH: with a mesh topology installed (head: --tp-fabric mesh + the nodes' Hello; node: the shipped
         // config) every peer is bound on its own local device of `dev`'s rail; the legacy `peer_ips` / `dev` /
         // `gid_idx` only name the rail here. No mesh topology = the legacy single-device bring-up below.
-        if world > 2 {
-            if let Some(links) = crate::tp::mesh_peer_links(rank, world, crate::tp::rail_of_dev(dev))? {
+        if world > 2 && crate::tp::topology_mesh().is_some() {
+            // review M4: the rail comes from the device's PCI domain; an unknown device is an error, never a guess
+            let rail = crate::tp::rail_of_dev(dev).ok_or_else(|| anyhow::anyhow!(
+                "connect_nway (mesh): {dev} is not a RoCE device of this box — cannot tell its rail"))?;
+            if let Some(links) = crate::tp::mesh_peer_links(rank, world, rail)? {
                 return Self::connect_mesh(rank, world, &links, tcp_port, slot_bytes);
             }
         }

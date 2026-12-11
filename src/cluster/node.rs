@@ -156,6 +156,7 @@ pub(super) fn node_handle(mut s: TcpStream) -> Result<(PathBuf, Option<PathBuf>,
 
     let (model_id, artifacts, draft_offer) = match recv_msg(&mut s)? {
         Msg::Manifest { model_id, artifacts, draft } => (model_id, artifacts, draft),
+        Msg::Error { msg } => bail!("the head refused this node: {msg}"),   // review M3: e.g. a --tp-fabric mismatch
         _ => bail!("expected Manifest"),
     };
     let adopted = adopt_staged(&artifacts);
@@ -202,6 +203,16 @@ pub(super) fn node_handle(mut s: TcpStream) -> Result<(PathBuf, Option<PathBuf>,
         Msg::Error { msg } => bail!("the head stopped the sync: {msg}"),
         _ => bail!("expected Config"),
     };
+    // review M3/M7: the shipped config must match this node's --tp-fabric (the Hello check makes this unreachable
+    // between builds of this source; it guards the config itself), and the mesh fabric is TP>2 only.
+    let mesh_here = crate::tp::fabric_mesh();
+    if mesh_here && cfg.world <= 2 {
+        bail!("--tp-fabric mesh is for --tp 3 or more (this session is --tp {}): restart this node without it", cfg.world);
+    }
+    if cfg.world > 2 && mesh_here == cfg.topology_mesh.is_empty() {
+        bail!("--tp-fabric mismatch: this node runs {}, the head shipped {} — run every box with the same --tp-fabric",
+              if mesh_here { "mesh" } else { "legacy" }, if cfg.topology_mesh.is_empty() { "a legacy config" } else { "a mesh topology" });
+    }
     crate::deprintln!("  [node] config from head: shard_mixers={} graph={} fp32_partials={} mtp={} depth={:?} mode_serve={}",
               cfg.shard_mixers, cfg.graph, cfg.fp32_partials, cfg.mtp, cfg.mtp_depth, cfg.mode_serve);
 

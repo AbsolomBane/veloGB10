@@ -387,3 +387,16 @@
         hash_cache_save(&cache);
         std::fs::write("/tmp/dsv41_segments.json", serde_json::to_vec_pretty(&out).unwrap()).unwrap();
     }
+
+    #[test]
+    fn legacy_hello_wire_has_no_roce_field() {
+        // review m4: an empty `roce` is not serialized (a legacy Hello is byte-identical to before); a mesh node's is
+        let h = Msg::Hello { version: "v".into(), role: "node".into(), hostname: "h".into(), roce: String::new() };
+        assert_eq!(serde_json::to_string(&h).unwrap(), r#"{"Hello":{"version":"v","role":"node","hostname":"h"}}"#);
+        let m = Msg::Hello { version: "v".into(), role: "node".into(), hostname: "h".into(), roce: "10.10.2.1+10.10.1.1".into() };
+        let back: Msg = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert!(matches!(back, Msg::Hello { ref roce, .. } if roce == "10.10.2.1+10.10.1.1"));
+        // and an old Hello without the field still parses (empty = legacy)
+        let old: Msg = serde_json::from_str(r#"{"Hello":{"version":"v","role":"node","hostname":"h"}}"#).unwrap();
+        assert!(matches!(old, Msg::Hello { ref roce, .. } if roce.is_empty()));
+    }

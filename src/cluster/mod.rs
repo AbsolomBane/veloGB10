@@ -77,7 +77,8 @@ pub struct Artifact {
 enum Msg {
     /// `roce` (TP-MESH, `--tp-fabric mesh`): a node's RoCE IPv4s, `+`-joined (`tp::mesh_local_entry`); empty on the
     /// legacy fabric and from the head. The head builds the per-rank mesh topology from it (`install_mesh_topology`).
-    Hello { version: String, role: String, hostname: String, #[serde(default)] roce: String },
+    /// review m4: `roce` is omitted from the wire when empty, so a legacy Hello serializes exactly as before.
+    Hello { version: String, role: String, hostname: String, #[serde(default, skip_serializing_if = "String::is_empty")] roce: String },
     /// `draft` (owner 2026-11-02, the drive-space check): the drafter files this session will offer after `Config`,
     /// so the node's space report covers everything the session would store on it. Empty = no drafter.
     Manifest { model_id: String, artifacts: Vec<Artifact>, #[serde(default)] draft: Vec<Artifact> },
