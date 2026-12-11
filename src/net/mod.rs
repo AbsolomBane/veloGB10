@@ -35,6 +35,10 @@ extern "C" {
     fn net_init(rank: c_int, world: c_int, peer_ips: *const *const c_char, n_peers: c_int,
                 tcp_port: c_int, dev_name: *const c_char,
                 gid_idx: c_int, fp32_capacity_bytes: c_int, payload_bytes: c_int) -> *mut NetCtx;
+    /// TP-MESH (--tp-fabric mesh, world > 2): every peer names the local device (+ its GID index) its QP lives on.
+    fn net_init_mesh(rank: c_int, world: c_int, peer_ips: *const *const c_char, peer_devs: *const *const c_char,
+                     peer_gids: *const c_int, n_peers: c_int, tcp_port: c_int,
+                     fp32_capacity_bytes: c_int, payload_bytes: c_int) -> *mut NetCtx;
     fn net_set_payload(c: *mut NetCtx, payload_bytes: c_int, fp32: c_int) -> c_int;
     /// TP-4F2: the NEXT net_init (world 4) builds a uniform one-shot ctx (consumed by that init).
     fn net_set_oneshot_uniform_once(on: c_int);
@@ -777,6 +781,14 @@ impl TpLink {
         anyhow::ensure!(world >= 2, "connect_nway: world must be >= 2");
         push_net_opts();
         anyhow::ensure!(peer_ips.len() >= world as usize, "connect_nway: peer_ips too short");
+        // TP-MESH: with a mesh topology installed (head: --tp-fabric mesh + the nodes' Hello; node: the shipped
+        // config) every peer is bound on its own local device of `dev`'s rail; the legacy `peer_ips` / `dev` /
+        // `gid_idx` only name the rail here. No mesh topology = the legacy single-device bring-up below.
+        if world > 2 {
+            if let Some(links) = crate::tp::mesh_peer_links(rank, world, crate::tp::rail_of_dev(dev))? {
+                return Self::connect_mesh(rank, world, &links, tcp_port, slot_bytes);
+            }
+        }
         let dev_c = CString::new(dev)?;
         let cstrs: Vec<CString> = peer_ips
             .iter()
@@ -791,6 +803,28 @@ impl TpLink {
         };
         if ctx.is_null() {
             anyhow::bail!("net_init failed (see [net_shim] logs above)");
+        }
+        Ok(TpLink { ctx, slot_bytes })
+    }
+
+    /// TP-MESH: the N-way bring-up with a per-peer local device (`links[p]` = (peer address, local device, gid
+    /// index); entry [rank] unused).
+    fn connect_mesh(rank: i32, world: i32, links: &[(IpAddr, String, i32)], tcp_port: u16,
+                    slot_bytes: usize) -> anyhow::Result<Self> {
+        anyhow::ensure!(links.len() >= world as usize, "connect_mesh: {} links for world {world}", links.len());
+        let ips: Vec<CString> = links.iter().take(world as usize).map(|(ip, _, _)| CString::new(ip.to_string()))
+            .collect::<Result<_, _>>()?;
+        let devs: Vec<CString> = links.iter().take(world as usize).map(|(_, d, _)| CString::new(d.as_str()))
+            .collect::<Result<_, _>>()?;
+        let gids: Vec<c_int> = links.iter().take(world as usize).map(|(_, _, g)| *g as c_int).collect();
+        let ip_ptrs: Vec<*const c_char> = ips.iter().map(|s| s.as_ptr()).collect();
+        let dev_ptrs: Vec<*const c_char> = devs.iter().map(|s| s.as_ptr()).collect();
+        let ctx = unsafe {
+            net_init_mesh(rank, world as c_int, ip_ptrs.as_ptr(), dev_ptrs.as_ptr(), gids.as_ptr(),
+                          (world - 1) as c_int, tcp_port as c_int, slot_bytes as c_int, 4)
+        };
+        if ctx.is_null() {
+            anyhow::bail!("net_init_mesh failed (see [net_shim] logs above)");
         }
         Ok(TpLink { ctx, slot_bytes })
     }

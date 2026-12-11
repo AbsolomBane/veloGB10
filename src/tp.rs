@@ -208,6 +208,13 @@ pub struct TpConfig {
     /// by the head after discovery and shipped to every node via `Msg::Config`; `from_opts` leaves
     /// it empty (empty = no discovered topology — only valid for world==2 or non-cluster paths).
     pub topology: Vec<String>,
+    /// TP-MESH (`--tp-fabric mesh`): every rank's RoCE IPv4 addresses, indexed by rank, each entry
+    /// `ip+ip+...` (all active devices, both ports, both rails). Empty = the legacy fabric (one IP per
+    /// rank in `topology`, one local port pair for every peer). Filled by the head from the nodes'
+    /// Hello and shipped to every node; each rank picks per (rail, peer) the local device whose
+    /// subnet holds one of the peer's addresses (`mesh_peer_links`).
+    #[serde(default)]
+    pub topology_mesh: Vec<String>,
     /// P4: this node's rank, shipped by the head (the head sets it per-node). The node is
     /// zero-config: it reads its rank + world + topology from the shipped config rather than
     /// deriving anything locally. Head processes ignore it (rank 0); `from_opts` defaults to 1 for
@@ -454,6 +461,7 @@ impl TpConfig {
             // P4: no discovered topology in a from_opts snapshot (the head overwrites these before
             // shipping; the node reads them from the shipped config). world==2 never needs topology.
             topology: Vec::new(),
+            topology_mesh: Vec::new(),
             node_rank: 1,
             // S9F (TP-DF2 leg): the from_opts snapshot predates the serving args — the head fills
             // these from its own --spec-source / --draft-dir before shipping; empty = "not set"
@@ -601,14 +609,30 @@ const DEFAULT_RDMA_DEV2: &str = "roceP2p1s0f1";
 pub fn rdma_devs() -> &'static Vec<String> {
     static DEVS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     DEVS.get_or_init(|| {
+        let mesh = fabric_mesh();
         if let Ok(s) = crate::opts::var(crate::opt!("rdma-dev")) {
             let v: Vec<String> = s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
             if !v.is_empty() {
+                if mesh {
+                    eprintln!("[tp] FATAL: --rdma-dev and --tp-fabric mesh exclude each other: the mesh fabric picks each \
+                               peer's device by subnet. Drop --rdma-dev (or run --tp-fabric legacy).");
+                    std::process::exit(2);
+                }
                 crate::reprintln!("[tp] RDMA devices {} (explicit --rdma-dev)", v.join(","));
                 return v;
             }
         }
         match detect_rdma_rails(std::path::Path::new("/sys/class/infiniband")) {
+            RailPick::Ambiguous(groups) if mesh => {
+                // TP-MESH: two cabled pairs is the triangle's normal state. The world>2 links bind each peer on
+                // the device its subnet names (mesh_peer_links); this pair only names the rails (rail 1 = the
+                // first entry, rail 2 = the second) for logs and the world-2 / bulk fallbacks.
+                crate::reprintln!("[tp] RDMA devices {} (--tp-fabric mesh: {} active port pairs [{}]; every TP>2 link picks \
+                                   each peer's device by subnet)",
+                                  groups[0].join(","), groups.len(),
+                                  groups.iter().map(|g| g.join(",")).collect::<Vec<_>>().join("  |  "));
+                groups[0].clone()
+            }
             RailPick::One(v) => {
                 crate::reprintln!("[tp] RDMA devices {} (auto-detected: the only active RoCE port pair on this box)", v.join(","));
                 v
@@ -621,7 +645,8 @@ pub fn rdma_devs() -> &'static Vec<String> {
             RailPick::Ambiguous(groups) => {
                 eprintln!("[tp] FATAL: this box has more than one active RoCE port pair: {}. Pick the pair this \
                            cluster is cabled on with --rdma-dev <d1[,d2]> (e.g. --rdma-dev {}) on this box's \
-                           --node / head command line.",
+                           --node / head command line — or, on a switchless triangle (each peer on its own port), \
+                           run every box with --tp-fabric mesh.",
                           groups.iter().map(|g| g.join(",")).collect::<Vec<_>>().join("  |  "), groups[0].join(","));
                 std::process::exit(2);
             }
@@ -715,6 +740,204 @@ pub(crate) fn resolve_gid_idx_at(sysfs: &std::path::Path, dev: &str) -> i32 {
             GID_IDX
         }
     }
+}
+
+// -------------------------------------------------------------------------------------------------
+// TP-MESH (`--tp-fabric mesh`): switchless fabrics (a 3-box triangle of direct cables) where each peer
+// sits behind its OWN local port. Every box publishes all its RoCE IPv4s at sync; every world>2 link
+// binds peer p's QP on the local device (of the link's rail) whose subnet holds one of p's addresses.
+// On a single shared subnet (a switch) the resolution names the same device for every peer: the
+// legacy link. world == 2 never takes this path.
+// -------------------------------------------------------------------------------------------------
+
+/// `--tp-fabric mesh` on this box.
+pub fn fabric_mesh() -> bool {
+    crate::opts::get(crate::opt!("tp-fabric")).as_deref().map(str::trim) == Some("mesh")
+}
+
+/// One active local RoCE v2 device with its IPv4 (read from its RoCE v2 GID) and prefix length.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocalRoce {
+    pub dev: String,
+    /// 1 = the first PCI domain among the active devices (rocep1s0fN), 2 = the second (roceP2p1s0fN)
+    pub rail: u8,
+    pub ip: std::net::Ipv4Addr,
+    pub prefix: u8,
+}
+
+impl LocalRoce {
+    fn mask(&self) -> u32 { if self.prefix == 0 { 0 } else { u32::MAX << (32 - self.prefix.min(32) as u32) } }
+    /// `peer` lies in this device's subnet (and is not this device's own address).
+    pub fn holds(&self, peer: std::net::Ipv4Addr) -> bool {
+        let m = self.mask();
+        m != 0 && peer != self.ip && (u32::from(peer) & m) == (u32::from(self.ip) & m)
+    }
+}
+
+/// `0000:0000:0000:0000:0000:ffff:0a0a:0201` -> 10.10.2.1 (the IPv4-mapped RoCE v2 GID).
+pub(crate) fn ipv4_of_gid(g: &str) -> Option<std::net::Ipv4Addr> {
+    let parts: Vec<&str> = g.trim().split(':').collect();
+    if parts.len() != 8 || parts[5] != "ffff" { return None; }
+    let hi = u16::from_str_radix(parts[6], 16).ok()?;
+    let lo = u16::from_str_radix(parts[7], 16).ok()?;
+    Some(std::net::Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8))
+}
+
+/// The prefix length of `ip` on `dev`'s netdev (`<sysfs>/<dev>/device/net/<netdev>`, then `ip -o -4 addr`).
+fn prefix_from_ip_cmd(sysfs: &std::path::Path, dev: &str, ip: std::net::Ipv4Addr) -> Option<u8> {
+    let netdev = std::fs::read_dir(sysfs.join(dev).join("device/net")).ok()?
+        .filter_map(|e| e.ok()).next()?.file_name().to_string_lossy().to_string();
+    let out = std::process::Command::new("ip").args(["-o", "-4", "addr", "show", "dev", &netdev]).output().ok()?;
+    prefix_in_ip_output(&String::from_utf8_lossy(&out.stdout), ip)
+}
+
+/// Parse `ip -o -4 addr show` output: the prefix of the `inet <ip>/<prefix>` entry for `ip`.
+pub(crate) fn prefix_in_ip_output(s: &str, ip: std::net::Ipv4Addr) -> Option<u8> {
+    let toks: Vec<&str> = s.split_whitespace().collect();
+    toks.windows(2).filter(|w| w[0] == "inet").find_map(|w| {
+        let mut it = w[1].split('/');
+        let a: std::net::Ipv4Addr = it.next()?.parse().ok()?;
+        let p: u8 = it.next()?.parse().ok()?;
+        (a == ip && p <= 32).then_some(p)
+    })
+}
+
+/// Every ACTIVE local RoCE v2 device with an IPv4-mapped GID, over a sysfs root (unit-testable; the
+/// prefix lookup is injected). Rail = rank of the device's PCI domain among the active devices' domains.
+pub(crate) fn roce_inventory_at(sysfs: &std::path::Path,
+                                prefix_of: &dyn Fn(&std::path::Path, &str, std::net::Ipv4Addr) -> Option<u8>) -> Vec<LocalRoce> {
+    let Ok(rd) = std::fs::read_dir(sysfs) else { return Vec::new() };
+    let mut names: Vec<String> = rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    names.sort();
+    let mut rows: Vec<(String, String, std::net::Ipv4Addr)> = Vec::new();
+    for n in names {
+        let active = std::fs::read_to_string(sysfs.join(&n).join("ports/1/state"))
+            .map(|s| s.trim().starts_with('4')).unwrap_or(false);
+        if !active { continue; }
+        let Some((_, _, g)) = scan_rocev2_gid(sysfs, &n) else { continue };
+        let Some(ip) = ipv4_of_gid(&g) else { continue };
+        let pci = std::fs::read_link(sysfs.join(&n).join("device")).ok()
+            .and_then(|p| p.file_name().map(|f| f.to_string_lossy().to_string())).unwrap_or_else(|| n.clone());
+        let dom = pci.split(':').next().unwrap_or("").to_string();
+        rows.push((dom, n, ip));
+    }
+    let mut doms: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
+    doms.sort();
+    doms.dedup();
+    let mut v: Vec<LocalRoce> = rows.into_iter().filter_map(|(dom, n, ip)| {
+        let rail = (doms.iter().position(|d| *d == dom)? + 1) as u8;
+        let prefix = prefix_of(sysfs, &n, ip)?;
+        Some(LocalRoce { dev: n, rail, ip, prefix })
+    }).collect();
+    v.sort_by(|a, b| (a.rail, &a.dev).cmp(&(b.rail, &b.dev)));   // rail order, then name (logs, publish order)
+    v
+}
+
+/// This box's RoCE inventory (resolved once, printed once).
+pub fn local_roce_inventory() -> &'static Vec<LocalRoce> {
+    static INV: std::sync::OnceLock<Vec<LocalRoce>> = std::sync::OnceLock::new();
+    INV.get_or_init(|| {
+        let v = roce_inventory_at(std::path::Path::new("/sys/class/infiniband"), &prefix_from_ip_cmd);
+        crate::reprintln!("[tp] RoCE inventory: {}", if v.is_empty() { "none".to_string() } else {
+            v.iter().map(|l| format!("{} rail {} {}/{}", l.dev, l.rail, l.ip, l.prefix)).collect::<Vec<_>>().join(", ") });
+        v
+    })
+}
+
+/// This box's mesh topology entry: every local RoCE IPv4, `+`-joined (what a rank publishes at sync).
+pub fn mesh_local_entry() -> String {
+    local_roce_inventory().iter().map(|l| l.ip.to_string()).collect::<Vec<_>>().join("+")
+}
+
+/// Parse one mesh topology entry (`ip+ip+...`).
+pub fn parse_mesh_entry(s: &str) -> Result<Vec<std::net::Ipv4Addr>> {
+    let v: Vec<std::net::Ipv4Addr> = s.split('+').map(str::trim).filter(|x| !x.is_empty())
+        .map(|x| x.parse().with_context(|| format!("mesh topology entry '{s}': '{x}' is not an IPv4")))
+        .collect::<Result<_>>()?;
+    anyhow::ensure!(!v.is_empty(), "mesh topology entry is empty");
+    Ok(v)
+}
+
+// TP-MESH: the head's (and the bench's) process-global mesh topology; nodes read `TpConfig::topology_mesh`.
+static TP_MESH: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Install the per-rank mesh topology (head after the nodes' Hello, or a bench from its CLI).
+pub fn set_topology_mesh(t: Vec<String>) {
+    if TP_MESH.set(t).is_err() { eprintln!("[tp] WARNING: mesh topology already installed — keeping the first"); }
+}
+
+/// The active mesh topology: the installed one (head/bench), else the shipped config's (node); None =
+/// the legacy fabric.
+pub fn topology_mesh() -> Option<&'static Vec<String>> {
+    TP_MESH.get().filter(|v| !v.is_empty())
+        .or_else(|| tp_config().map(|c| &c.topology_mesh).filter(|v| !v.is_empty()))
+}
+
+/// The pure (rail, peer) resolution: for every peer p != rank, the ONE (peer address, local device) pair
+/// where a local device of `rail` holds one of p's addresses. Zero or several matches = a loud error.
+pub(crate) fn resolve_mesh_peers(local: &[LocalRoce], topo: &[Vec<std::net::Ipv4Addr>], rank: usize, rail: u8)
+    -> Result<Vec<Option<(std::net::Ipv4Addr, String)>>>
+{
+    anyhow::ensure!(rank < topo.len(), "mesh: rank {rank} outside the topology ({} ranks)", topo.len());
+    let mine: Vec<&LocalRoce> = local.iter().filter(|l| l.rail == rail).collect();
+    let names = || mine.iter().map(|l| format!("{} {}/{}", l.dev, l.ip, l.prefix)).collect::<Vec<_>>().join(", ");
+    anyhow::ensure!(!mine.is_empty(), "mesh: rank {rank} has no active RoCE device on rail {rail}");
+    let mut out = vec![None; topo.len()];
+    for (p, ips) in topo.iter().enumerate() {
+        if p == rank { continue; }
+        let hits: Vec<(std::net::Ipv4Addr, &LocalRoce)> = ips.iter()
+            .flat_map(|ip| mine.iter().filter(move |l| l.holds(*ip)).map(move |l| (*ip, *l))).collect();
+        match hits.as_slice() {
+            [(ip, l)] => out[p] = Some((*ip, l.dev.clone())),
+            [] => anyhow::bail!("mesh: rank {rank} rail {rail}: no local device shares a subnet with peer {p} ({}) — \
+                                 local rail-{rail} devices: {} (check the cabling / addresses)",
+                                ips.iter().map(|i| i.to_string()).collect::<Vec<_>>().join("+"), names()),
+            many => anyhow::bail!("mesh: rank {rank} rail {rail}: peer {p} is reachable on several local devices ({}) — \
+                                   the mesh fabric needs exactly one",
+                                  many.iter().map(|(i, l)| format!("{i} via {}", l.dev)).collect::<Vec<_>>().join(", ")),
+        }
+    }
+    Ok(out)
+}
+
+/// The rail (1 or 2) a device belongs to: the inventory's, else its position in `rdma_devs()`, else 1.
+pub fn rail_of_dev(dev: &str) -> u8 {
+    local_roce_inventory().iter().find(|l| l.dev == dev).map(|l| l.rail)
+        .or_else(|| rdma_devs().iter().position(|d| d == dev).map(|i| (i + 1) as u8))
+        .unwrap_or(1)
+}
+
+/// The local devices of `rail` (mesh preflights check every one the links may bind).
+pub fn mesh_local_devs(rail: u8) -> Vec<String> {
+    local_roce_inventory().iter().filter(|l| l.rail == rail).map(|l| l.dev.clone()).collect()
+}
+
+/// The rail-1 local device whose subnet holds `peer` (mesh bulk shipping toward one node / the head).
+pub fn mesh_dev_toward(peer: std::net::Ipv4Addr) -> Option<String> {
+    let hits: Vec<&LocalRoce> = local_roce_inventory().iter().filter(|l| l.rail == 1 && l.holds(peer)).collect();
+    (hits.len() == 1).then(|| hits[0].dev.clone())
+}
+
+/// TP-MESH: the per-peer (address, local device, gid index) of one world>2 link on `rail`, indexed by
+/// peer rank (entry [rank] = unspecified, unused). None = no mesh topology installed (the legacy fabric).
+pub fn mesh_peer_links(rank: i32, world: i32, rail: u8) -> Result<Option<Vec<(IpAddr, String, i32)>>> {
+    if world <= 2 { return Ok(None); }
+    let Some(t) = topology_mesh() else { return Ok(None) };
+    anyhow::ensure!(t.len() >= world as usize, "mesh topology has {} entries but world={world}", t.len());
+    let topo: Vec<Vec<std::net::Ipv4Addr>> = t.iter().take(world as usize).map(|e| parse_mesh_entry(e)).collect::<Result<_>>()?;
+    let res = resolve_mesh_peers(local_roce_inventory(), &topo, rank as usize, rail)?;
+    let mut out = Vec::with_capacity(world as usize);
+    for (p, r) in res.into_iter().enumerate() {
+        match r {
+            Some((ip, dev)) => {
+                let gid = resolve_gid_idx(&dev);
+                crate::reprintln!("[tp] mesh rail {rail}: rank {rank} -> peer {p} at {ip} via {dev} (gid {gid})");
+                out.push((IpAddr::V4(ip), dev, gid));
+            }
+            None => out.push((IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), String::new(), 0)),
+        }
+    }
+    Ok(Some(out))
 }
 
 pub struct TpContext {
@@ -1166,5 +1389,135 @@ mod rail_detect_tests {
         let r = fixture("none", &[("rocep1s0f0", "0000:01:00.0", false, false)]);
         assert!(matches!(detect_rdma_rails(&r), RailPick::None(_)));
         assert!(matches!(detect_rdma_rails(std::path::Path::new("/nonexistent/gb10/ib")), RailPick::None(_)));
+    }
+}
+
+#[cfg(test)]
+mod mesh_tests {
+    //! TP-MESH (`--tp-fabric mesh`): inventory over sysfs fixtures and the (rail, peer) -> device resolution.
+    use super::{ipv4_of_gid, parse_mesh_entry, prefix_in_ip_output, resolve_mesh_peers, roce_inventory_at, LocalRoce, TpConfig};
+    use std::net::Ipv4Addr;
+    use std::path::PathBuf;
+
+    fn gid(ip: Ipv4Addr) -> String {
+        let o = ip.octets();
+        format!("0000:0000:0000:0000:0000:ffff:{:02x}{:02x}:{:02x}{:02x}", o[0], o[1], o[2], o[3])
+    }
+
+    /// devs: (name, pci, active, ipv4)
+    fn fixture(tag: &str, devs: &[(&str, &str, bool, Option<Ipv4Addr>)]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("gb10_mesh_fixture_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let pcis = root.join("_pci");
+        for (n, pci, active, ip) in devs {
+            let port = root.join(n).join("ports/1");
+            std::fs::create_dir_all(port.join("gid_attrs/types")).unwrap();
+            std::fs::create_dir_all(port.join("gids")).unwrap();
+            std::fs::write(port.join("state"), if *active { "4: ACTIVE\n" } else { "1: DOWN\n" }).unwrap();
+            std::fs::write(port.join("gid_attrs/types/3"), "RoCE v2\n").unwrap();
+            std::fs::write(port.join("gids/3"), ip.map_or("0000:0000:0000:0000:0000:0000:0000:0000".to_string(), gid)).unwrap();
+            std::fs::create_dir_all(pcis.join(pci)).unwrap();
+            std::os::unix::fs::symlink(pcis.join(pci), root.join(n).join("device")).unwrap();
+        }
+        root
+    }
+    fn ip(s: &str) -> Ipv4Addr { s.parse().unwrap() }
+    fn p24(_: &std::path::Path, _: &str, _: Ipv4Addr) -> Option<u8> { Some(24) }
+    fn lr(dev: &str, rail: u8, a: &str) -> LocalRoce { LocalRoce { dev: dev.into(), rail, ip: ip(a), prefix: 24 } }
+
+    /// The GX10 of the real triangle (cx7-ip.sh): left port f0 -> DELL-2 (10.10.1/11), right port f1 -> DELL-1 (10.10.2/12).
+    fn gx10() -> Vec<LocalRoce> {
+        vec![lr("rocep1s0f0", 1, "10.10.1.1"), lr("rocep1s0f1", 1, "10.10.2.1"),
+             lr("roceP2p1s0f0", 2, "10.10.11.1"), lr("roceP2p1s0f1", 2, "10.10.12.1")]
+    }
+    /// rank 0 = DELL-1 (head), rank 1 = GX10, rank 2 = DELL-2; each entry = every RoCE address of that box.
+    fn triangle() -> Vec<Vec<Ipv4Addr>> {
+        vec![vec![ip("10.10.2.2"), ip("10.10.3.2"), ip("10.10.12.2"), ip("10.10.13.2")],
+             vec![ip("10.10.1.1"), ip("10.10.2.1"), ip("10.10.11.1"), ip("10.10.12.1")],
+             vec![ip("10.10.1.2"), ip("10.10.3.1"), ip("10.10.11.2"), ip("10.10.13.1")]]
+    }
+
+    #[test]
+    fn gid_and_prefix_parsing() {
+        assert_eq!(ipv4_of_gid("0000:0000:0000:0000:0000:ffff:0a0a:0201"), Some(ip("10.10.2.1")));
+        assert_eq!(ipv4_of_gid("fe80:0000:0000:0000:0000:0000:0000:0001"), None);
+        let out = "7: enp1s0f1np1    inet 10.10.2.1/24 brd 10.10.2.255 scope global noprefixroute enp1s0f1np1\\       valid_lft forever";
+        assert_eq!(prefix_in_ip_output(out, ip("10.10.2.1")), Some(24));
+        assert_eq!(prefix_in_ip_output(out, ip("10.10.2.9")), None);
+        assert_eq!(parse_mesh_entry("10.10.2.2+10.10.3.2").unwrap(), vec![ip("10.10.2.2"), ip("10.10.3.2")]);
+        assert_eq!(parse_mesh_entry("10.10.2.2").unwrap(), vec![ip("10.10.2.2")]);
+        assert!(parse_mesh_entry("").is_err());
+        assert!(parse_mesh_entry("10.10.2.2+nope").is_err());
+    }
+
+    #[test]
+    fn inventory_reads_every_active_port_with_rails_by_pci_domain() {
+        let r = fixture("tri", &[("rocep1s0f0", "0000:01:00.0", true, Some(ip("10.10.1.1"))),
+                                 ("rocep1s0f1", "0000:01:00.1", true, Some(ip("10.10.2.1"))),
+                                 ("roceP2p1s0f0", "0002:01:00.0", true, Some(ip("10.10.11.1"))),
+                                 ("roceP2p1s0f1", "0002:01:00.1", true, Some(ip("10.10.12.1")))]);
+        assert_eq!(roce_inventory_at(&r, &p24), gx10());
+        // a down port and an unaddressed port do not count
+        let r = fixture("half", &[("rocep1s0f0", "0000:01:00.0", false, Some(ip("10.10.1.1"))),
+                                  ("rocep1s0f1", "0000:01:00.1", true, Some(ip("10.10.2.1"))),
+                                  ("roceP2p1s0f0", "0002:01:00.0", true, None),
+                                  ("roceP2p1s0f1", "0002:01:00.1", true, Some(ip("10.10.12.1")))]);
+        assert_eq!(roce_inventory_at(&r, &p24), vec![lr("rocep1s0f1", 1, "10.10.2.1"), lr("roceP2p1s0f1", 2, "10.10.12.1")]);
+        assert!(roce_inventory_at(std::path::Path::new("/nonexistent/gb10/ib"), &p24).is_empty());
+    }
+
+    #[test]
+    fn triangle_binds_each_peer_on_its_own_port_per_rail() {
+        let t = triangle();
+        // GX10 = rank 1: the head (DELL-1) is behind f1, DELL-2 behind f0 — on both rails
+        let r1 = resolve_mesh_peers(&gx10(), &t, 1, 1).unwrap();
+        assert_eq!(r1, vec![Some((ip("10.10.2.2"), "rocep1s0f1".into())), None, Some((ip("10.10.1.2"), "rocep1s0f0".into()))]);
+        let r2 = resolve_mesh_peers(&gx10(), &t, 1, 2).unwrap();
+        assert_eq!(r2, vec![Some((ip("10.10.12.2"), "roceP2p1s0f1".into())), None, Some((ip("10.10.11.2"), "roceP2p1s0f0".into()))]);
+        // DELL-1 = rank 0 (head; left f0 -> GX10 10.10.2/12, right f1 -> DELL-2 10.10.3/13)
+        let dell1 = vec![lr("rocep1s0f0", 1, "10.10.2.2"), lr("rocep1s0f1", 1, "10.10.3.2"),
+                         lr("roceP2p1s0f0", 2, "10.10.12.2"), lr("roceP2p1s0f1", 2, "10.10.13.2")];
+        let h = resolve_mesh_peers(&dell1, &t, 0, 1).unwrap();
+        assert_eq!(h, vec![None, Some((ip("10.10.2.1"), "rocep1s0f0".into())), Some((ip("10.10.3.1"), "rocep1s0f1".into()))]);
+    }
+
+    #[test]
+    fn a_switch_subnet_resolves_to_the_legacy_single_device() {
+        // one shared /24 behind one port pair: every peer lands on the same device (= the legacy link)
+        let local = vec![lr("rocep1s0f1", 1, "192.168.100.11"), lr("roceP2p1s0f1", 2, "192.168.200.11")];
+        let t = vec![vec![ip("192.168.100.11"), ip("192.168.200.11")], vec![ip("192.168.100.12"), ip("192.168.200.12")],
+                     vec![ip("192.168.100.13"), ip("192.168.200.13")], vec![ip("192.168.100.14"), ip("192.168.200.14")]];
+        let r = resolve_mesh_peers(&local, &t, 0, 1).unwrap();
+        assert!(r[1..].iter().all(|x| x.as_ref().map(|(_, d)| d.as_str()) == Some("rocep1s0f1")));
+        assert_eq!(r[3], Some((ip("192.168.100.14"), "rocep1s0f1".into())));
+    }
+
+    #[test]
+    fn missing_or_ambiguous_peers_are_loud_errors() {
+        let mut t = triangle();
+        t[2] = vec![ip("10.10.9.2")];            // DELL-2 on no subnet the GX10 has
+        let e = resolve_mesh_peers(&gx10(), &t, 1, 1).unwrap_err().to_string();
+        assert!(e.contains("peer 2") && e.contains("no local device"), "{e}");
+        let mut local = gx10();
+        local.push(lr("rocep9s0f0", 1, "10.10.1.7"));   // a second rail-1 device on DELL-2's subnet
+        let e = resolve_mesh_peers(&local, &triangle(), 1, 1).unwrap_err().to_string();
+        assert!(e.contains("several local devices"), "{e}");
+        let e = resolve_mesh_peers(&[lr("rocep1s0f0", 1, "10.10.1.1")], &triangle(), 1, 2).unwrap_err().to_string();
+        assert!(e.contains("no active RoCE device on rail 2"), "{e}");
+        assert!(resolve_mesh_peers(&gx10(), &triangle(), 3, 1).is_err());
+    }
+
+    #[test]
+    fn tp_config_without_the_mesh_field_still_parses() {
+        let c = TpConfig::from_opts();
+        assert!(c.topology_mesh.is_empty());
+        let mut v = serde_json::to_value(&c).unwrap();
+        v.as_object_mut().unwrap().remove("topology_mesh");
+        let back: TpConfig = serde_json::from_value(v).unwrap();
+        assert!(back.topology_mesh.is_empty());
+        let mut c2 = c.clone();
+        c2.topology_mesh = vec!["10.10.2.2+10.10.3.2".into(), "10.10.2.1".into()];
+        let rt: TpConfig = serde_json::from_str(&serde_json::to_string(&c2).unwrap()).unwrap();
+        assert_eq!(rt.topology_mesh, c2.topology_mesh);
     }
 }

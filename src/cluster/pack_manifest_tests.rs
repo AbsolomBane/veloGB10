@@ -156,7 +156,7 @@
         let head = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
             let mut h = TcpStream::connect(addr).unwrap();
-            send_msg(&mut h, &Msg::Hello { version: "1".into(), role: "head".into(), hostname: "t".into() }).unwrap();
+            send_msg(&mut h, &Msg::Hello { version: "1".into(), role: "head".into(), hostname: "t".into(), roce: String::new() }).unwrap();
             h
         });
         let (mut s, _) = accept_head(&l, Duration::from_millis(300)).unwrap();

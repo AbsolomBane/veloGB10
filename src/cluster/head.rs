@@ -13,8 +13,9 @@ use super::*;
 /// A node built from this source always refuses first (the comparison is the same string inequality, so
 /// its `Msg::Error` arrives instead of a Hello); this check is for a node that does not, and it keeps the
 /// guarantee on the head, the side the operator reads. Nothing of the model is shipped before it.
-pub(super) fn head_hello(s: &mut TcpStream, node: &NodeInfo, mine: &str) -> Result<()> {
-    send_msg(s, &Msg::Hello { version: mine.to_string(), role: "head".into(), hostname: hostname() })?;
+/// Returns the node's published RoCE addresses (TP-MESH; empty on the legacy fabric).
+pub(super) fn head_hello(s: &mut TcpStream, node: &NodeInfo, mine: &str) -> Result<String> {
+    send_msg(s, &Msg::Hello { version: mine.to_string(), role: "head".into(), hostname: hostname(), roce: String::new() })?;
     // TP-4D (C4): a node whose session process is wedged (accepted the connection, never answers) must not hang
     // the head forever; the bound covers only the Hello exchange, the later replies wait for pack hashing.
     s.set_read_timeout(Some(HEAD_HELLO_WAIT)).ok();
@@ -23,11 +24,11 @@ pub(super) fn head_hello(s: &mut TcpStream, node: &NodeInfo, mine: &str) -> Resu
         node.hostname, node.addr, HEAD_HELLO_WAIT.as_secs()))?;
     s.set_read_timeout(None).ok();
     match hello {
-        Msg::Hello { version, .. } => {
+        Msg::Hello { version, roce, .. } => {
             if let Err(why) = version_match(mine, &version) {
                 bail!("node {} ({}) refused by the head: {why}", node.hostname, node.addr);
             }
-            Ok(())
+            Ok(roce)
         }
         Msg::Error { msg } => bail!("node rejected: {msg}"),
         _ => bail!("expected node Hello"),
@@ -41,7 +42,9 @@ pub(super) fn head_hello(s: &mut TcpStream, node: &NodeInfo, mine: &str) -> Resu
 /// control stream — the TP serving session keeps it as its control plane; the bench path drops it.
 /// One node's answer to the manifest, before anything ships: the open stream, the hashes it lacks and its
 /// drive-space report.
-pub(super) struct Offer { s: TcpStream, pub(super) missing: Vec<String>, pub(super) space: Option<SpaceReport> }
+pub(super) struct Offer { s: TcpStream, pub(super) missing: Vec<String>, pub(super) space: Option<SpaceReport>,
+                         /// TP-MESH: the node's published RoCE addresses (`ip+ip+...`; empty on the legacy fabric)
+                         pub(super) roce: String }
 
 /// Phase 1 of a node's sync: connect, check the version, offer the manifest (and the drafter files that will follow)
 /// and read the node's answer. Nothing ships here.
@@ -51,14 +54,35 @@ pub(super) fn head_sync_one(node: &NodeInfo, model_id: &str, artifacts: &[Artifa
         .with_context(|| format!("connect {}", node.addr))?;
     s.set_nodelay(true).ok();
     harden_or_warn(&s, "head"); // TP-4D (C3/C9): both ends of the retained stream
-    head_hello(&mut s, node, &binary_version())?;
+    let roce = head_hello(&mut s, node, &binary_version())?;
     send_msg(&mut s, &Msg::Manifest { model_id: model_id.into(), artifacts: artifacts.to_vec(),
                                       draft: draft.map(|d| d.1.clone()).unwrap_or_default() })?;
     match recv_msg(&mut s)? {
-        Msg::Missing { hashes, space } => Ok(Offer { s, missing: hashes, space }),
+        Msg::Missing { hashes, space } => Ok(Offer { s, missing: hashes, space, roce }),
         Msg::Error { msg } => bail!("node error: {msg}"),
         _ => bail!("expected Missing"),
     }
+}
+
+/// TP-MESH (`--tp-fabric mesh` on the head): the per-rank RoCE address lists — rank 0 = this box, rank i = the i-th
+/// node's Hello — installed for the head's own links and shipped to every node in its `TpConfig`. A node that
+/// published nothing (not started with --tp-fabric mesh) stops the session here, before anything ships.
+pub(super) fn install_mesh_topology(nodes: &[NodeInfo], offers: &[Offer]) -> Result<()> {
+    if !crate::tp::fabric_mesh() { return Ok(()); }
+    let mine = crate::tp::mesh_local_entry();
+    if mine.is_empty() { bail!("--tp-fabric mesh: this head has no active RoCE v2 IPv4 address"); }
+    let mut t = vec![mine];
+    for (i, (n, o)) in nodes.iter().zip(offers).enumerate() {
+        if o.roce.is_empty() {
+            bail!("--tp-fabric mesh: node {} ({}, rank {}) published no RoCE addresses — start it with --tp-fabric mesh too",
+                  n.hostname, n.addr, i + 1);
+        }
+        crate::tp::parse_mesh_entry(&o.roce).with_context(|| format!("node {} ({})", n.hostname, n.addr))?;
+        t.push(o.roce.clone());
+    }
+    for (r, e) in t.iter().enumerate() { crate::deprintln!("[head] mesh topology rank {r}: {e}"); }
+    crate::tp::set_topology_mesh(t);
+    Ok(())
 }
 
 /// Owner 2026-11-02: every node's drive must hold what this session would store on it; checked after every node
@@ -81,7 +105,7 @@ pub(super) fn space_check(nodes: &[NodeInfo], offers: &mut [Offer]) -> Result<()
 fn head_negotiate_bulk(s: &mut TcpStream, node: &NodeInfo, total: u64) -> Result<Option<crate::net::bulk::BulkLink>> {
     use crate::net::bulk::{BulkEndpoint, BulkLink, BULK_MIN_BYTES};
     let mut local_link = if total >= BULK_MIN_BYTES && !node.addr.ip().is_loopback() {
-        match BulkLink::open_default() {
+        match BulkLink::open_toward(node.addr.ip()) {   // TP-MESH: the port toward this node (default otherwise)
             Ok((l, ep)) => Some((l, ep)),
             Err(e) => {
                 crate::deprintln!("[head] bulk RDMA unavailable for {} ({e:#}) — using TCP", node.hostname);
@@ -155,6 +179,9 @@ pub(super) fn head_ship(node: &NodeInfo, node_rank: i32, offer: Offer, model_dir
             // blob cache — the node loads that copy too, never its own disk at the head's path.
             node_cfg.ship_shards = srcs.is_some() || (cfg.exl3 && !artifacts.is_empty());
             node_cfg.topology = topology.to_vec();
+            // TP-MESH: the per-rank RoCE address lists (empty = the legacy fabric) — the node resolves its own
+            // per-peer devices from them at link bring-up.
+            node_cfg.topology_mesh = crate::tp::topology_mesh().cloned().unwrap_or_default();
             // CLI-1: the head's resolved option registry rides the config (v23), taken at ship time
             // so every option the head resolved before its sync reaches the node.
             node_cfg.opts = crate::opts::snapshot();
@@ -319,6 +346,7 @@ pub fn run_head_retain(model_dir: &Path, explicit: Option<Vec<SocketAddr>>, disc
         offers.push(head_sync_one(node, mid, &per_rank[rank], draft.as_ref())?);
     }
     space_check(&nodes, &mut offers)?;
+    install_mesh_topology(&nodes, &offers)?;   // TP-MESH (--tp-fabric mesh): before anything ships
     // Velo-Fabric: ship to all world-1 nodes in parallel (1 scoped thread per node, each with its own bulk RDMA QP).
     if nodes.len() > 1 { SHIP_FANOUT_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
     let ship_res: Result<Vec<TcpStream>> = std::thread::scope(|scope| -> Result<Vec<TcpStream>> {
@@ -461,6 +489,7 @@ pub fn run_head_session(model_dir: &Path, explicit: Option<Vec<SocketAddr>>, dis
         offers.push(head_sync_one(node, mid, &per_rank[rank], draft.as_ref())?);
     }
     space_check(&nodes, &mut offers)?;
+    install_mesh_topology(&nodes, &offers)?;   // TP-MESH (--tp-fabric mesh): before anything ships
     // Velo-Fabric: ship to all world-1 nodes in parallel (rank-ordered return).
     if nodes.len() > 1 { SHIP_FANOUT_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
     let ship_res: Result<Vec<TcpStream>> = std::thread::scope(|scope| -> Result<Vec<TcpStream>> {

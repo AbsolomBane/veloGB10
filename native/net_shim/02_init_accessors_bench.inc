@@ -8,7 +8,8 @@ static NetCtx* net_init_world2(int rank, const char* peer_ip, int tcp_port, cons
                                int gid_idx, int fp32_capacity_bytes, int payload_bytes);
 static NetCtx* net_init_nway(int rank, int world, const char* const* peer_ips,
                              int tcp_port, const char* dev_name, int gid_idx,
-                             int fp32_capacity_bytes, int payload_bytes);
+                             int fp32_capacity_bytes, int payload_bytes,
+                             const char* const* peer_devs, const int* peer_gids);
 static void net_proxy_loop_world2(NetCtx* c, int core);
 static void net_proxy_loop_nway(NetCtx* c, int core);
 static int nway_recv_slot(NetCtx* c, uint64_t e, int p);
@@ -47,7 +48,37 @@ NetCtx* net_init(int rank, int world, const char* const* peer_ips, int n_peers,
                                fp32_capacity_bytes, payload_bytes);
     }
     return net_init_nway(rank, world, peer_ips, tcp_port, dev_name, gid_idx,
-                         fp32_capacity_bytes, payload_bytes);
+                         fp32_capacity_bytes, payload_bytes, NULL, NULL);
+}
+
+// TP-MESH (--tp-fabric mesh, world > 2 only): like net_init, but every peer names the LOCAL RoCE
+// device (and that device's GID index) its QP must live on — a switchless triangle reaches each
+// peer through its own port. `peer_devs[p]` / `peer_gids[p]` are indexed by PEER RANK (entry [rank]
+// unused). The first distinct device in rank order becomes device 0 (the legacy field set); the same
+// host buffer is registered on every device in use. One distinct device = the legacy ctx exactly.
+NetCtx* net_init_mesh(int rank, int world, const char* const* peer_ips,
+                      const char* const* peer_devs, const int* peer_gids, int n_peers,
+                      int tcp_port, int fp32_capacity_bytes, int payload_bytes) {
+    if (world <= 2) { LOGE("net_init_mesh: world %d — the mesh fabric is world > 2 only", world); return NULL; }
+    if (!peer_devs || !peer_gids) { LOGE("net_init_mesh: peer_devs / peer_gids is NULL"); return NULL; }
+    if (payload_bytes <= 0 || payload_bytes > fp32_capacity_bytes) {
+        LOGE("payload_bytes %d out of range (capacity %d)", payload_bytes, fp32_capacity_bytes);
+        return NULL;
+    }
+    if (TP_SIGNAL_EVERY > TP_RING_SLOTS) { LOGE("I4 violated: S=%d > R=%d", TP_SIGNAL_EVERY, TP_RING_SLOTS); return NULL; }
+    if (world > TP_NWAY_MAX_WORLD) { LOGE("world %d must be in [3,%d]", world, TP_NWAY_MAX_WORLD); return NULL; }
+    if (n_peers != world - 1 || !peer_ips) {
+        LOGE("net_init_mesh: n_peers=%d != world-1=%d, or peer_ips is NULL", n_peers, world - 1);
+        return NULL;
+    }
+    for (int p = 0; p < world; p++) {
+        if (p == rank) continue;
+        if (!peer_devs[p] || !peer_devs[p][0]) { LOGE("net_init_mesh: rank %d: no device for peer %d", rank, p); return NULL; }
+    }
+    const char* dev0 = NULL; int gid0 = 0;
+    for (int p = 0; p < world && !dev0; p++) if (p != rank) { dev0 = peer_devs[p]; gid0 = peer_gids[p]; }
+    return net_init_nway(rank, world, peer_ips, tcp_port, dev0, gid0,
+                         fp32_capacity_bytes, payload_bytes, peer_devs, peer_gids);
 }
 
 // PR #15 (review R2, S-B9-REL-PRPORT3): the GID index is resolved ONCE at boot on the Rust side
@@ -346,7 +377,8 @@ static NetCtx* net_init_world2(int rank, const char* peer_ip, int tcp_port, cons
 // rank 0 (lower) listens, rank r>0 connects. peer_ip for a given partner is peer_ips[partner_rank].
 static NetCtx* net_init_nway(int rank, int world, const char* const* peer_ips,
                              int tcp_port, const char* dev_name, int gid_idx,
-                             int fp32_capacity_bytes, int payload_bytes) {
+                             int fp32_capacity_bytes, int payload_bytes,
+                             const char* const* peer_devs, const int* peer_gids) {
     cudaSetDevice(0);   // PR #15: same device pin as world2 (see net_init_world2)
     NetCtx* c = (NetCtx*)calloc(1, sizeof(NetCtx));
     c->port_num = 1; c->gid_idx = gid_idx; c->rank = rank; c->rng = 0x9E3779B9u ^ (unsigned)rank;
@@ -428,6 +460,45 @@ static NetCtx* net_init_nway(int rank, int world, const char* const* peer_ips,
     if (!c->mr){ LOGE("reg_mr on host buffer (%s)", strerror(errno)); return NULL; }
     if (cudaHostGetDevicePointer(&c->dbuf, c->hbuf, 0) != cudaSuccess){ LOGE("devptr"); return NULL; }
 
+    // TP-MESH: map every peer to a local device. Legacy (peer_devs == NULL): all peers on device 0.
+    // Mesh: device 0 = dev_name (net_init_mesh passes the first peer's device); every further distinct
+    // device is opened here with its own PD / CQs and its own MR over the SAME (final) host buffer.
+    int peer_dev_idx[TP_NWAY_MAX_WORLD];
+    memset(peer_dev_idx, 0, sizeof(peer_dev_idx));
+    c->ndev = 1;
+    if (peer_devs) {
+        for (int p = 0; p < world; p++) {
+            if (p == rank) continue;
+            int d = -1;
+            if (!strcmp(peer_devs[p], dev_name)) d = 0;
+            for (int k = 1; k < c->ndev && d < 0; k++) if (!strcmp(peer_devs[p], c->xdev[k].name)) d = k;
+            if (d < 0) {
+                if (c->ndev >= TP_MAX_DEVS) { LOGE("mesh: more than %d local devices requested", TP_MAX_DEVS); return NULL; }
+                d = c->ndev;
+                NetDevRes* x = &c->xdev[d];
+                snprintf(x->name, sizeof(x->name), "%s", peer_devs[p]);
+                x->gid_idx = peer_gids[p];
+                struct ibv_device* xd = NULL;
+                for (int i = 0; i < n; i++) if (!strcmp(ibv_get_device_name(devs[i]), x->name)) xd = devs[i];
+                if (!xd) { LOGE("mesh: device %s (peer %d) not found", x->name, p); return NULL; }
+                x->ctx = ibv_open_device(xd);
+                x->pd  = x->ctx ? ibv_alloc_pd(x->ctx) : NULL;
+                x->cq_send    = x->ctx ? create_hot_cq(x->ctx, 512) : NULL;
+                x->cq_startup = x->ctx ? ibv_create_cq(x->ctx, 256, NULL, NULL, 0) : NULL;
+                if (!x->ctx || !x->pd || !x->cq_send || !x->cq_startup) { LOGE("mesh: ctx/pd/cq on %s", x->name); return NULL; }
+                x->mr = ibv_reg_mr(x->pd, c->hbuf, c->region_bytes,
+                    IBV_ACCESS_LOCAL_WRITE|IBV_ACCESS_REMOTE_WRITE|IBV_ACCESS_REMOTE_READ);
+                if (!x->mr) { LOGE("mesh: reg_mr on %s (%s)", x->name, strerror(errno)); return NULL; }
+                c->ndev++;
+            } else if (peer_gids[p] != (d == 0 ? gid_idx : c->xdev[d].gid_idx)) {
+                LOGE("mesh: peer %d names device %s with gid %d, already bound at gid %d", p, peer_devs[p],
+                     peer_gids[p], d == 0 ? gid_idx : c->xdev[d].gid_idx);
+                return NULL;
+            }
+            peer_dev_idx[p] = d;
+        }
+    }
+
     if ((c->dev_ctx_h = (tp_dev_ctx*)host_alloc_with_retry(sizeof(tp_dev_ctx))) == NULL){
         LOGE("cudaHostAlloc(dev_ctx)"); return NULL; }
     memset(c->dev_ctx_h, 0, sizeof(tp_dev_ctx));
@@ -478,6 +549,11 @@ static NetCtx* net_init_nway(int rank, int world, const char* const* peer_ips,
     union ibv_gid mygid;
     if (get_valid_roce_gid(c->ctx, c->port_num, &gid_idx, &mygid) != 0){ LOGE("query_gid"); return NULL; }
     c->gid_idx = gid_idx;   // PR #15: record the index actually bound (the Rust-resolved one, unchanged here)
+    for (int d = 1; d < c->ndev; d++) {
+        NetDevRes* x = &c->xdev[d];
+        if (get_valid_roce_gid(x->ctx, c->port_num, &x->gid_idx, &x->gid) != 0){ LOGE("query_gid (mesh %s)", x->name); return NULL; }
+    }
+    if (c->ndev > 1) LOGE("TP-MESH: %d local devices (dev0 %s gid %d)", c->ndev, dev_name, gid_idx);
 
     // Phase 1C: for oneshot_uniform (100% proxy-owned, no control-plane traffic on its QPs),
     // allocate a lock-free IBV_THREAD_DOMAIN parent domain so ibv_wr_* posts skip per-QP spinlocks.
@@ -492,6 +568,19 @@ static NetCtx* net_init_nway(int rank, int world, const char* const* peer_ips,
         }
     }
     struct ibv_pd* qp_pd = c->td_pd ? c->td_pd : c->pd;
+    if (c->oneshot_uniform) {
+        for (int d = 1; d < c->ndev; d++) {
+            NetDevRes* x = &c->xdev[d];
+            struct ibv_td_init_attr tda; memset(&tda, 0, sizeof(tda));
+            x->td = ibv_alloc_td(x->ctx, &tda);
+            if (x->td) {
+                struct ibv_parent_domain_init_attr pda; memset(&pda, 0, sizeof(pda));
+                pda.pd = x->pd; pda.td = x->td;
+                x->td_pd = ibv_alloc_parent_domain(x->ctx, &pda);
+                if (!x->td_pd) { ibv_dealloc_td(x->td); x->td = NULL; }
+            }
+        }
+    }
 
     // One QP per peer. The lower rank listens, the higher connects (deterministic, matches tcp_exchange).
     for (int p = 0; p < world; p++) {
@@ -499,19 +588,33 @@ static NetCtx* net_init_nway(int rank, int world, const char* const* peer_ips,
         PeerLink* pl = &c->peers[p];
         const char* pip = peer_ips[p];
         if (!pip || !pip[0]) { LOGE("rank %d: peer_ips[%d] empty", rank, p); return NULL; }
+        // TP-MESH: this peer's local device (0 = the legacy fields — every legacy ctx).
+        const int pd_i = peer_dev_idx[p];
+        NetDevRes* px = pd_i ? &c->xdev[pd_i] : NULL;
+        struct ibv_context* p_ctx  = px ? px->ctx : c->ctx;
+        struct ibv_pd*      p_pd   = px ? px->pd  : c->pd;
+        struct ibv_pd*      p_qppd = px ? (px->td_pd ? px->td_pd : px->pd) : qp_pd;
+        struct ibv_cq*      p_cqs  = px ? px->cq_send    : c->cq_send;
+        struct ibv_cq*      p_cqr  = px ? px->cq_startup : c->cq_startup;
+        struct ibv_mr*      p_mr   = px ? px->mr  : c->mr;
+        const int           p_gidi = px ? px->gid_idx : gid_idx;
+        const union ibv_gid p_gid  = px ? px->gid : mygid;
+        pl->dev = pd_i; pl->lkey = p_mr->lkey;
+        if (c->ndev > 1) LOGE("TP-MESH: rank %d peer %d (%s) via %s gid %d", rank, p, pip,
+                              px ? px->name : dev_name, p_gidi);
 
         const unsigned inl_try[3] = { 512u, 256u, 64u };
         if (c->oneshot_uniform) {
             for (int t = 0; t < 3 && !pl->qp; t++) {
                 struct ibv_qp_init_attr_ex qex; memset(&qex, 0, sizeof(qex));
-                qex.send_cq = c->cq_send; qex.recv_cq = c->cq_startup; qex.qp_type = IBV_QPT_RC;
+                qex.send_cq = p_cqs; qex.recv_cq = p_cqr; qex.qp_type = IBV_QPT_RC;
                 qex.cap.max_send_wr = 256; qex.cap.max_recv_wr = 256;
                 qex.cap.max_send_sge = 1; qex.cap.max_recv_sge = 1;
                 qex.cap.max_inline_data = inl_try[t];
                 qex.comp_mask = IBV_QP_INIT_ATTR_PD | IBV_QP_INIT_ATTR_SEND_OPS_FLAGS;
-                qex.pd = qp_pd;
+                qex.pd = p_qppd;
                 qex.send_ops_flags = IBV_QP_EX_WITH_RDMA_WRITE;
-                pl->qp = ibv_create_qp_ex(c->ctx, &qex);
+                pl->qp = ibv_create_qp_ex(p_ctx, &qex);
                 if (pl->qp) {
                     pl->qpx = ibv_qp_to_qp_ex(pl->qp);
                     unsigned mi = qex.cap.max_inline_data ? qex.cap.max_inline_data : inl_try[t];
@@ -521,11 +624,11 @@ static NetCtx* net_init_nway(int rank, int world, const char* const* peer_ips,
         }
         if (!pl->qp) {
             struct ibv_qp_init_attr qia; memset(&qia,0,sizeof(qia));
-            qia.send_cq=c->cq_send; qia.recv_cq=c->cq_startup; qia.qp_type=IBV_QPT_RC;
+            qia.send_cq=p_cqs; qia.recv_cq=p_cqr; qia.qp_type=IBV_QPT_RC;
             qia.cap.max_send_wr=256; qia.cap.max_recv_wr=256; qia.cap.max_send_sge=1; qia.cap.max_recv_sge=1;
             for (int t = 0; t < 3 && !pl->qp; t++) {
                 qia.cap.max_inline_data = inl_try[t];
-                pl->qp = ibv_create_qp(c->pd, &qia);
+                pl->qp = ibv_create_qp(p_pd, &qia);
                 if (pl->qp) {
                     unsigned mi = qia.cap.max_inline_data ? qia.cap.max_inline_data : inl_try[t];
                     if (c->max_inline == 0 || mi < c->max_inline) c->max_inline = mi;
@@ -541,7 +644,7 @@ static NetCtx* net_init_nway(int rank, int world, const char* const* peer_ips,
 
         NwayExch lo, re; memset(&lo,0,sizeof(lo));
         lo.rank = (uint32_t)rank;
-        lo.e.qpn=pl->qp->qp_num; lo.e.psn=0x1000+(rank^p)*333; lo.e.addr=(uint64_t)c->hbuf; lo.e.rkey=c->mr->rkey; lo.e.gid=mygid;
+        lo.e.qpn=pl->qp->qp_num; lo.e.psn=0x1000+(rank^p)*333; lo.e.addr=(uint64_t)c->hbuf; lo.e.rkey=p_mr->rkey; lo.e.gid=p_gid;
         // Per-pair deterministic schedule (P4/R8): the LOWER rank listens, the HIGHER rank connects,
         // on a port derived from the ordered pair (min,max). Each pair therefore has exactly one
         // listener, no two pairs contend for the same port, and both sides verify the sender's rank.
@@ -558,7 +661,7 @@ static NetCtx* net_init_nway(int rank, int world, const char* const* peer_ips,
         a.qp_state=IBV_QPS_RTR; a.path_mtu=IBV_MTU_4096; a.dest_qp_num=re.e.qpn; a.rq_psn=re.e.psn;
         a.max_dest_rd_atomic=1; a.min_rnr_timer=12;
         a.ah_attr.is_global=1; a.ah_attr.port_num=c->port_num;
-        a.ah_attr.grh.dgid=re.e.gid; a.ah_attr.grh.sgid_index=gid_idx; a.ah_attr.grh.hop_limit=1;
+        a.ah_attr.grh.dgid=re.e.gid; a.ah_attr.grh.sgid_index=p_gidi; a.ah_attr.grh.hop_limit=1;
         if (ibv_modify_qp(pl->qp,&a, IBV_QP_STATE|IBV_QP_AV|IBV_QP_PATH_MTU|IBV_QP_DEST_QPN|
             IBV_QP_RQ_PSN|IBV_QP_MAX_DEST_RD_ATOMIC|IBV_QP_MIN_RNR_TIMER)){ LOGE("RTR(peer %d)", p); return NULL; }
         memset(&a,0,sizeof(a));

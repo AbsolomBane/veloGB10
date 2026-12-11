@@ -181,7 +181,13 @@ fn dual_agree(rank: usize, _world: usize, pair_ok: bool) -> (Option<String>, Str
     let devs = crate::tp::rdma_devs();
     let dev2 = devs.get(1).cloned();
     let mut local = if !pair_ok { Err("the dsv41 PDL exchange pair is not serving (--dsv41-xchg legacy or --tp-gpu-recv on)".to_string()) }
-                    else if let Some(d) = &dev2 {
+                    else if crate::tp::topology_mesh().is_some() {
+        // TP-MESH: rail 2 binds each peer on its own local rail-2 device — preflight every one of them.
+        let d2 = crate::tp::mesh_local_devs(2);
+        if d2.is_empty() { Err("no active rail-2 RoCE device on this box (mesh)".to_string()) }
+        else { d2.iter().try_for_each(|d| crate::exl3_forward::xtp::rail_local_preflight(d, crate::tp::resolve_gid_idx(d)))
+                   .map_err(|e| format!("{e:#}")) }
+    } else if let Some(d) = &dev2 {
         crate::exl3_forward::xtp::rail_local_preflight(d, crate::tp::resolve_gid_idx(d)).map_err(|e| format!("{e:#}"))
     } else { Err(format!("only one RDMA device ({}) on this box", devs.join(","))) };
     if let Err(e) = &mut local { *e = format!("rank {rank}: {e}"); }

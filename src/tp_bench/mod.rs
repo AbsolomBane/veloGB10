@@ -171,6 +171,20 @@ pub fn trace_dump(label: &str) {
 /// P3 placeholder peer-IP list for the N-way bench (P6 supplies the real topology). Indexed by PEER
 /// RANK: rank 0 = the head IP, everything else = loopback (the world>2 attach is still gated behind
 /// `attach_tp`'s panic, so this path only exercises the QP bootstrap + round schedule transport).
+/// TP-MESH: `--peer-ips` entries may list several addresses per rank (`ip+ip+...`, a switchless triangle): the full
+/// lists become the mesh topology (every N-way link then binds each peer on its own local port, matched by subnet)
+/// and each rank's first address stands in for the legacy list. Plain entries = the legacy fabric, unchanged.
+pub(crate) fn bench_ips(list: &[String], world: usize) -> anyhow::Result<Vec<std::net::IpAddr>> {
+    anyhow::ensure!(list.len() >= world, "--peer-ips needs {world} rank-indexed entries (got {})", list.len());
+    let l = &list[..world];
+    if l.iter().any(|e| e.contains('+')) {
+        crate::tp::set_topology_mesh(l.to_vec());
+        l.iter().map(|e| crate::tp::parse_mesh_entry(e).map(|v| std::net::IpAddr::V4(v[0]))).collect()
+    } else {
+        l.iter().map(|s| s.trim().parse::<std::net::IpAddr>().map_err(|e| anyhow::anyhow!("--peer-ips '{s}': {e}"))).collect()
+    }
+}
+
 fn bench_peer_ips(world: u32, head_ip: &str) -> Vec<std::net::IpAddr> {
     let mut v = Vec::with_capacity(world as usize);
     for r in 0..world as i32 {
@@ -210,7 +224,7 @@ pub fn run(a: BenchArgs) -> anyhow::Result<()> {
         // P6 supplies the real peer-IP topology via `--peer`-rank list; P3 falls back to a placeholder
         // (head IP for rank 0, loopback for the rest) so the N-way QP bootstrap + round schedule run.
         let ips: Vec<std::net::IpAddr> = if a.peer_ips.len() >= a.world as usize {
-            a.peer_ips[..a.world as usize].iter().map(|s| s.parse()).collect::<Result<_, _>>()?
+            bench_ips(&a.peer_ips, a.world as usize)?   // TP-MESH: `ip+ip` entries = mesh
         } else {
             bench_peer_ips(a.world, &a.peer)
         };

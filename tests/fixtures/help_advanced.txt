@@ -147,6 +147,7 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --tp-dec-grecv <on|off>            EXL3 TP decode GPU receive (off = cpu_done only)  [on]
     --tp-dec-xport <on|off>            EXL3 TP decode transport (off = the serial pair)  [on]
     --tp-dh-shard <on|off>             EXL3 TP sharded MTP-head screen  [on]
+    --tp-fabric <legacy|mesh>          TP>2 RoCE fabric: legacy (one port pair reaches every peer: a switch) or mesh (switchless: each peer sits behind its own local port, matched by subnet; every box publishes all its RoCE IPv4s at sync and every N-way link binds each peer's QP on the device whose subnet holds that peer). Set it on the head AND every node; world 2 ignores it  [legacy] (per box)
     --tp-fp32-partials                 NVFP4 TP fp32 partials  [off]
     --tp-gpu-recv <on|off>             NVFP4 TP GPU-direct all-reduce receive (on / off; unset = the shipped config). Naive TP=4 (lever 1b): `on` makes the single-stage reduce ctx's K2 validate every peer's NIC-written tail itself (the proxy skips its CPU receive stage); unset/off = the CPU bounce. Not GPUDirect RDMA: the payload lands in pinned host memory either way  [auto (TpConfig)]
     --tp-graph                         NVFP4 TP decode graphs  [off]

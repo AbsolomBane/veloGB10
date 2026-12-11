@@ -278,7 +278,7 @@ static int post_range_nway(NetCtx* c, uint64_t e) {
     sg[li] = (struct ibv_sge){ .addr = (uint64_t)&cm.len_tag, .length = 8, .lkey = 0 };
     sg[pi] = (struct ibv_sge){ .addr   = (uint64_t)send_slot(c, e),
                                .length = (unsigned)(len + TP_TAIL_BYTES),
-                               .lkey   = c->mr->lkey };
+                               .lkey   = pl->lkey };   // TP-MESH: the peer's device MR (== c->mr->lkey legacy)
     sg[ci] = (struct ibv_sge){ .addr = (uint64_t)&cm, .length = sizeof(TpCommit16), .lkey = 0 };
 
     memset(wr, 0, sizeof(wr));
@@ -400,7 +400,7 @@ static int post_range_oneshot(NetCtx* c, uint64_t e) {
                 qpx->wr_flags = pay_inline ? IBV_SEND_INLINE : 0;
                 ibv_wr_rdma_write(qpx, pl->remote_rkey, pay_raddr);
                 if (pay_inline) ibv_wr_set_inline_data(qpx, sptr, pay_len);
-                else            ibv_wr_set_sge(qpx, c->mr->lkey, (uint64_t)sptr, pay_len);
+                else            ibv_wr_set_sge(qpx, pl->lkey, (uint64_t)sptr, pay_len);
 
                 qpx->wr_id = TP_ONESHOT_TAG(e, p);
                 qpx->wr_flags = IBV_SEND_INLINE | (sig ? IBV_SEND_SIGNALED : 0);
@@ -416,7 +416,7 @@ static int post_range_oneshot(NetCtx* c, uint64_t e) {
                 qpx->wr_flags = IBV_SEND_SIGNALED | (pay_inline ? IBV_SEND_INLINE : 0);
                 ibv_wr_rdma_write(qpx, pl->remote_rkey, pay_raddr);
                 if (pay_inline) ibv_wr_set_inline_data(qpx, sptr, pay_len);
-                else            ibv_wr_set_sge(qpx, c->mr->lkey, (uint64_t)sptr, pay_len);
+                else            ibv_wr_set_sge(qpx, pl->lkey, (uint64_t)sptr, pay_len);
             }
             rc = ibv_wr_complete(qpx);
         } else {
@@ -425,7 +425,7 @@ static int post_range_oneshot(NetCtx* c, uint64_t e) {
             const int pi = invert ? 1 : 0;
             const int ci = invert ? 0 : 1;
 
-            sg[pi] = (struct ibv_sge){ .addr = (uint64_t)sptr, .length = pay_len, .lkey = pay_inline ? 0 : c->mr->lkey };
+            sg[pi] = (struct ibv_sge){ .addr = (uint64_t)sptr, .length = pay_len, .lkey = pay_inline ? 0 : pl->lkey };
             sg[ci] = (struct ibv_sge){ .addr = (uint64_t)&cm, .length = sizeof(TpCommit16), .lkey = 0 };
             memset(&wr[0], 0, sizeof(wr[0])); memset(&wr[1], 0, sizeof(wr[0]));
 
@@ -460,7 +460,10 @@ static int post_range_oneshot(NetCtx* c, uint64_t e) {
 // `tx_retired[p]` line (per-QP in-order retirement -> the I3 reuse gate keys the PREVIOUS slot owner).
 static int drain_cq_nway(NetCtx* c) {
     struct ibv_wc wc[32];
-    int n = ibv_poll_cq(c->cq_send, 32, wc);
+    // TP-MESH: every device's send CQ (one device = exactly the old single ibv_poll_cq). A peer's CQEs
+    // come only from its own device's CQ, in per-QP order, so the per-peer `hi[p]` maxima below and the
+    // TP_XCHG_WR_ID count are the same whether the batch came from one CQ or from several.
+    int n = poll_send_cqs(c, 32, wc);
     if (n <= 0) return 0;
     uint64_t hi[TP_NWAY_MAX_WORLD];
     memset(hi, 0, sizeof(hi));
@@ -1264,7 +1267,7 @@ int net_flush(NetCtx* c) {
     }
     if (rc) { LOGE("flush post_send"); return -1; }
     for (;;) {
-        struct ibv_wc wc; int n = ibv_poll_cq(c->cq_send, 1, &wc);
+        struct ibv_wc wc; int n = ibv_poll_cq(control_cq_send(c), 1, &wc);   // TP-MESH: the control QP's device
         if (n < 0) return -1;
         if (n == 0) { if (c->aborted) return -2; cpu_relax(); continue; }
         if (wc.status != IBV_WC_SUCCESS) { LOGE("flush wc %d", wc.status); return -3; }

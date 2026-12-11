@@ -87,7 +87,7 @@ pub fn run_reduce_dec_nway(a: DecWorldArgs) -> anyhow::Result<()> {
     if a.main_core >= 0 && !net::pin_thread(a.main_core) {
         anyhow::bail!("could not pin the bench thread to core {} — refusing to report numbers", a.main_core);
     }
-    let ips: Vec<std::net::IpAddr> = a.peer_ips[..world].iter().map(|s| s.parse()).collect::<Result<_, _>>()?;
+    let ips: Vec<std::net::IpAddr> = super::bench_ips(&a.peer_ips, world)?;   // TP-MESH: `ip+ip` entries = mesh
     let mut link = TpLink::connect_nway(a.rank, world as i32, &ips, a.port, &a.dev, a.gid, crate::tp::TP_SLOT_BYTES)?;
     link.set_payload(2560 * 4, true)?;
     let ctx = link.ctx_device_ptr();
@@ -333,7 +333,7 @@ fn run_reduce_single_nway(a: DecWorldArgs) -> anyhow::Result<()> {
     if a.main_core >= 0 && !net::pin_thread(a.main_core) {
         anyhow::bail!("could not pin the bench thread to core {} — refusing to report numbers", a.main_core);
     }
-    let ips: Vec<std::net::IpAddr> = a.peer_ips[..world].iter().map(|s| s.parse()).collect::<Result<_, _>>()?;
+    let ips: Vec<std::net::IpAddr> = super::bench_ips(&a.peer_ips, world)?;   // TP-MESH: `ip+ip` entries = mesh
     // rail-1-style rd link first (every rank does the same sequence, so the handshakes pair), then the uniform ctx
     let mut link = TpLink::connect_nway(a.rank, world as i32, &ips, a.port, &a.dev, a.gid, crate::tp::TP_SLOT_BYTES)?;
     link.set_payload(2560 * 4, true)?;
@@ -509,7 +509,7 @@ pub fn run_vp_gather_nway(a: DecWorldArgs) -> anyhow::Result<()> {
     if a.main_core >= 0 && !net::pin_thread(a.main_core) {
         anyhow::bail!("could not pin the bench thread to core {} — refusing to report numbers", a.main_core);
     }
-    let ips: Vec<std::net::IpAddr> = a.peer_ips[..world].iter().map(|s| s.parse()).collect::<Result<_, _>>()?;
+    let ips: Vec<std::net::IpAddr> = super::bench_ips(&a.peer_ips, world)?;   // TP-MESH: `ip+ip` entries = mesh
     let mut link = TpLink::connect_nway(a.rank, world as i32, &ips, a.port, &a.dev, a.gid, crate::tp::TP_SLOT_BYTES)?;
     link.set_payload(2560 * 4, true)?;
     let ctx = link.ctx_device_ptr();

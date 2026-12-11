@@ -622,6 +622,8 @@ pub const REG: &[Opt] = &[
           help: "test drill: <rank>:<seconds> sleep before the boot rendezvous" },
     Opt { flag: "tp-cache", env: "GB10_TP_CACHE", ty: Ty::Path, def: "~/.cache", cat: Cat::Tp, scope: Scope::Local, vis: Vis::Adv,
           help: "node blob cache dir" },
+    Opt { flag: "tp-fabric", env: "", ty: Ty::Choice(&["legacy", "mesh"]), def: "legacy", cat: Cat::Tp, scope: Scope::Local, vis: Vis::Adv,
+          help: "TP>2 RoCE fabric: legacy (one port pair reaches every peer: a switch) or mesh (switchless: each peer sits behind its own local port, matched by subnet; every box publishes all its RoCE IPv4s at sync and every N-way link binds each peer's QP on the device whose subnet holds that peer). Set it on the head AND every node; world 2 ignores it" },
     Opt { flag: "tp-capture", env: "GB10_TP_CAPTURE", ty: Ty::Path, def: "unset", cat: Cat::Diag, scope: Scope::Spmd, vis: Vis::Adv,
           help: "TP debug capture path" },
     Opt { flag: "tp-dds-prior", env: "GB10_TP_DDS_PRIOR", ty: Ty::Text, def: "on", cat: Cat::Tp, scope: Scope::Spmd, vis: Vis::Adv,

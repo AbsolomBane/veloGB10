@@ -874,6 +874,42 @@ static inline uint64_t control_remote_addr(NetCtx* c) {
 static inline uint32_t control_remote_rkey(NetCtx* c) {
     return (c->world == 2) ? c->remote_rkey : c->peers[control_peer_rank(c)].remote_rkey;
 }
+
+// ---- TP-MESH (--tp-fabric mesh): per-device CQ / lkey accessors ----------------------------------
+// Device 0 is the legacy single-device field set; devices 1..ndev-1 live in xdev[]. With ndev <= 1
+// (every legacy ctx, every world==2 ctx) these return exactly the legacy fields, so the pre-mesh code
+// paths are unchanged. A peer's send / recv completions land ONLY on its own device's CQs (a QP is
+// bound to CQs of its own ibv_context), and per-QP completion order is preserved inside one CQ.
+static inline int net_ndev(const NetCtx* c) { return c->ndev > 1 ? c->ndev : 1; }
+static inline struct ibv_cq* dev_cq_send(NetCtx* c, int d)    { return d == 0 ? c->cq_send    : c->xdev[d].cq_send; }
+static inline struct ibv_cq* dev_cq_startup(NetCtx* c, int d) { return d == 0 ? c->cq_startup : c->xdev[d].cq_startup; }
+static inline int peer_dev(NetCtx* c, int peer_rank) { return (c->world == 2 || !c->peers) ? 0 : c->peers[peer_rank].dev; }
+// lkey of the shared host buffer as registered on the device that carries `peer_rank`'s QP.
+static inline uint32_t peer_lkey(NetCtx* c, int peer_rank) {
+    return (c->world == 2 || !c->peers) ? c->mr->lkey : c->peers[peer_rank].lkey;
+}
+static inline uint32_t control_lkey(NetCtx* c) { return (c->world == 2) ? c->mr->lkey : peer_lkey(c, control_peer_rank(c)); }
+static inline struct ibv_cq* peer_cq_send(NetCtx* c, int peer_rank)    { return dev_cq_send(c, peer_dev(c, peer_rank)); }
+static inline struct ibv_cq* control_cq_send(NetCtx* c)    { return (c->world == 2) ? c->cq_send    : peer_cq_send(c, control_peer_rank(c)); }
+static inline struct ibv_cq* control_cq_startup(NetCtx* c) { return (c->world == 2) ? c->cq_startup : dev_cq_startup(c, peer_dev(c, control_peer_rank(c))); }
+
+// Poll the send CQs of EVERY device of the ctx into `wc` (at most `max` entries), round-robin over the
+// devices from a rotating start so no device's CQ starves. Returns the number of CQEs (0..max) or -1 on a
+// poll error. One device = exactly `ibv_poll_cq(c->cq_send, max, wc)`.
+static int poll_send_cqs(NetCtx* c, int max, struct ibv_wc* wc) {
+    const int nd = net_ndev(c);
+    if (nd == 1) return ibv_poll_cq(c->cq_send, max, wc);
+    static __thread unsigned rot = 0;
+    const int start = (int)(rot++ % (unsigned)nd);
+    int got = 0;
+    for (int k = 0; k < nd && got < max; k++) {
+        const int d = (start + k) % nd;
+        int n = ibv_poll_cq(dev_cq_send(c, d), max - got, wc + got);
+        if (n < 0) return -1;
+        got += n;
+    }
+    return got;
+}
 // world>2 control receive slots, RING-KEYED by the pair's generation (R10): sender `src`'s
 // exchange with generation g lands at ctrl_recv_off + (src*TP_CTRL_RING + g%TP_CTRL_RING)*stride.
 // The old single-slot-per-sender design had a clobber race: the peer's exchange returns as soon as

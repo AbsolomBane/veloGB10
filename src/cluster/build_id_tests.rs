@@ -203,7 +203,7 @@
         let node = std::thread::spawn(move || { let (s, _) = l.accept().unwrap(); node_handle(s).map(|_| ()) });
         let mut h = TcpStream::connect(addr).unwrap();
         let theirs = binary_version().replacen("-r", "-rdead", 1);
-        send_msg(&mut h, &Msg::Hello { version: theirs.clone(), role: "head".into(), hostname: "t".into() }).unwrap();
+        send_msg(&mut h, &Msg::Hello { version: theirs.clone(), role: "head".into(), hostname: "t".into(), roce: String::new() }).unwrap();
         match recv_msg(&mut h).unwrap() {
             Msg::Error { msg } => assert_eq!(msg, format!("binary mismatch: head {theirs} vs node {}", binary_version())),
             other => panic!("the node must refuse, got {other:?}"),
@@ -223,7 +223,7 @@
             let fake = std::thread::spawn(move || {
                 let (mut s, _) = l.accept().unwrap();
                 let got = recv_msg(&mut s).unwrap();
-                send_msg(&mut s, &Msg::Hello { version: node_version, role: "node".into(), hostname: "fake".into() }).unwrap();
+                send_msg(&mut s, &Msg::Hello { version: node_version, role: "node".into(), hostname: "fake".into(), roce: String::new() }).unwrap();
                 // what the head sends next, if anything (None = it hung up: nothing was shipped)
                 (got, recv_msg(&mut s).ok())
             });
@@ -235,7 +235,7 @@
             let (first, next) = fake.join().unwrap();
             assert!(matches!(first, Msg::Hello { ref role, .. } if role == "head"));
             assert_eq!(next.is_some(), r.is_ok(), "a refused node is sent nothing after the Hello");
-            r
+            r.map(|_roce| ())   // TP-MESH: head_hello now returns the node's published RoCE addresses
         };
         assert!(run(binary_version()).is_ok(), "the same build pairs");
         let other = binary_version().replacen("-r", "-rdead", 1);

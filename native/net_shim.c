@@ -117,7 +117,30 @@ typedef struct PeerLink {
     uint64_t          remote_addr;
     uint32_t          remote_rkey;
     char              peer_ip[64];
+    // TP-MESH (--tp-fabric mesh): the local RoCE device this peer's QP lives on (index into the
+    // ctx's device set; 0 = the primary device = the legacy single-device fields) and that device's
+    // lkey for the shared host buffer. Legacy ctxs: dev 0 and the primary MR's lkey on every peer.
+    int               dev;
+    uint32_t          lkey;
 } PeerLink;
+
+/* TP-MESH: one extra local RoCE device of an N-way ctx (switchless triangle: each peer sits behind
+ * its own port, i.e. its own ibv device). Device 0 is NOT stored here — it stays in the legacy
+ * NetCtx fields (ctx/pd/td/td_pd/cq_send/cq_startup/mr/gid_idx) so a single-device ctx is the
+ * pre-mesh layout and code path. The same host buffer is registered once per device (own PD/MR). */
+#define TP_MAX_DEVS 4
+typedef struct NetDevRes {
+    char                name[64];
+    int                 gid_idx;
+    union ibv_gid       gid;
+    struct ibv_context* ctx;
+    struct ibv_pd*      pd;
+    struct ibv_td*      td;
+    struct ibv_pd*      td_pd;
+    struct ibv_cq*      cq_send;
+    struct ibv_cq*      cq_startup;
+    struct ibv_mr*      mr;
+} NetDevRes;
 
 typedef struct NetCtx {
     struct ibv_context* ctx;
@@ -157,6 +180,10 @@ typedef struct NetCtx {
                               // single-stage reduce ctx; world==4 only). Set only by net_set_oneshot_uniform_once.
     struct NetCtx* parent;    // TP-4F2: the primary link; this ctx's abort is mirrored into it (and vice versa)
     PeerLink* peers;         // array indexed by PEER RANK, size world (slot [rank] is unused/valid=0)
+    // TP-MESH: local devices in use (0/1 = the legacy single device; >1 only under --tp-fabric mesh).
+    // xdev[1..ndev) hold the extra devices; xdev[0] is unused (device 0 = the legacy fields).
+    int       ndev;
+    NetDevRes xdev[TP_MAX_DEVS];
     uint64_t nway_flags_off;  // byte offset of the per-peer flag region inside hbuf (0 at world==2)
     uint64_t nway_flags_d;    // device ptr to the per-peer flag region (0 at world==2)
     uint64_t nway_recv_off;   // byte offset of the per-round recv rings (0 at world==2); rounds*R slots

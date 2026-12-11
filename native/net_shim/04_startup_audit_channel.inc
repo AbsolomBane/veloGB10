@@ -48,7 +48,7 @@ int net_exchange(NetCtx* c, int nbytes) {
         }
     } else {
         struct ibv_sge sge; memset(&sge,0,sizeof(sge));
-        sge.addr=(uint64_t)net_send_hptr(c); sge.length=nbytes; sge.lkey=c->mr->lkey;
+        sge.addr=(uint64_t)net_send_hptr(c); sge.length=nbytes; sge.lkey=control_lkey(c);   // TP-MESH
         struct ibv_send_wr wr, *bad; memset(&wr,0,sizeof(wr));
         wr.sg_list=&sge; wr.num_sge=1; wr.opcode=IBV_WR_RDMA_WRITE_WITH_IMM; wr.send_flags=IBV_SEND_SIGNALED;
         wr.imm_data=(uint32_t)g;
@@ -70,8 +70,8 @@ int net_exchange(NetCtx* c, int nbytes) {
         // hot path, so polling cq_send directly is both safe and required.
         int r = 0;
         if (!__atomic_load_n(&c->proxy_running, __ATOMIC_ACQUIRE))
-            r = ibv_poll_cq(c->cq_send, 1, &wc);                    // our signaled send
-        if (r == 0) r = ibv_poll_cq(c->cq_startup, 1, &wc);         // the peer's incoming WITH_IMM
+            r = ibv_poll_cq(control_cq_send(c), 1, &wc);            // our signaled send (TP-MESH: control QP's device)
+        if (r == 0) r = ibv_poll_cq(control_cq_startup(c), 1, &wc); // the peer's incoming WITH_IMM
         if (r<0){ LOGE("poll_cq"); return -1; }
         if (r==0){
             // The proxy may have retired our send CQE (shared cq_send) — accept its handoff.
@@ -234,7 +234,7 @@ static int exchange_one_impl(NetCtx* c, int peer_rank, int nbytes, uint64_t dead
 
     const int use_inl = ((unsigned)nbytes <= c->max_inline);
     struct ibv_sge sge; memset(&sge, 0, sizeof(sge));
-    sge.addr = (uint64_t)ctrl_send_slot(c); sge.length = (uint32_t)nbytes; sge.lkey = use_inl ? 0 : c->mr->lkey;
+    sge.addr = (uint64_t)ctrl_send_slot(c); sge.length = (uint32_t)nbytes; sge.lkey = use_inl ? 0 : peer_lkey(c, peer_rank);
     struct ibv_send_wr wr, *bad; memset(&wr, 0, sizeof(wr));
     wr.wr_id = TP_XCHG_WR_ID;
     wr.sg_list = &sge; wr.num_sge = 1;
@@ -254,7 +254,7 @@ static int exchange_one_impl(NetCtx* c, int peer_rank, int nbytes, uint64_t dead
     uint64_t s_last_probe = s_t0;
     for (;;) {
         if (!__atomic_load_n(&c->proxy_running, __ATOMIC_ACQUIRE)) {
-            struct ibv_wc wc; int r = ibv_poll_cq(c->cq_send, 1, &wc);
+            struct ibv_wc wc; int r = ibv_poll_cq(peer_cq_send(c, peer_rank), 1, &wc);   // TP-MESH: the peer's device
             if (r < 0) { LOGE("exchange_one poll_cq"); return -1; }
             if (r > 0) {
                 if (wc.status != IBV_WC_SUCCESS) { LOGE("exchange_one send wc status %d", wc.status); return -3; }
@@ -389,7 +389,7 @@ int net_exchange_all_peers(NetCtx* c, int nbytes, uint64_t deadline_ns) {
     uint64_t s_last_probe = s_t0;
     for (;;) {
         if (!__atomic_load_n(&c->proxy_running, __ATOMIC_ACQUIRE)) {
-            struct ibv_wc wc[16]; int n = ibv_poll_cq(c->cq_send, 16, wc);
+            struct ibv_wc wc[16]; int n = poll_send_cqs(c, 16, wc);   // TP-MESH: sends to every peer -> every device
             if (n < 0) { LOGE("exchange_all poll_cq"); return -1; }
             for (int i = 0; i < n; i++) {
                 if (wc[i].status != IBV_WC_SUCCESS) { LOGE("exchange_all send wc %d", wc[i].status); return -3; }
@@ -469,6 +469,8 @@ void net_shutdown(NetCtx* c) {
         c->peers = NULL;
     }
     if (c->mr) ibv_dereg_mr(c->mr);
+    // TP-MESH: the extra devices' MRs cover the same host buffer — deregister them before it is freed.
+    for (int d = 1; d < c->ndev && d < TP_MAX_DEVS; d++) if (c->xdev[d].mr) ibv_dereg_mr(c->xdev[d].mr);
     if (c->hbuf) host_free_mapped(c->hbuf, c->hbuf_mmap, c->hbuf_map_bytes);
     if (c->dev_ctx_h) cudaFreeHost(c->dev_ctx_h);
     if (c->gpu_ts_h) cudaFreeHost(c->gpu_ts_h);
@@ -480,5 +482,14 @@ void net_shutdown(NetCtx* c) {
     if (c->td) ibv_dealloc_td(c->td);
     if (c->pd) ibv_dealloc_pd(c->pd);
     if (c->ctx) ibv_close_device(c->ctx);
+    for (int d = 1; d < c->ndev && d < TP_MAX_DEVS; d++) {   // TP-MESH: extra devices (QPs destroyed above)
+        NetDevRes* xd = &c->xdev[d];
+        if (xd->cq_send) ibv_destroy_cq(xd->cq_send);
+        if (xd->cq_startup) ibv_destroy_cq(xd->cq_startup);
+        if (xd->td_pd) ibv_dealloc_pd(xd->td_pd);
+        if (xd->td) ibv_dealloc_td(xd->td);
+        if (xd->pd) ibv_dealloc_pd(xd->pd);
+        if (xd->ctx) ibv_close_device(xd->ctx);
+    }
     free(c);
 }

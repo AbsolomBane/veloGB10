@@ -326,6 +326,20 @@ impl BulkLink {
         Ok((Self { ctx, chunk_bytes: BULK_CHUNK_BYTES as usize }, ep))
     }
 
+    /// TP-MESH: open on the local rail-1 device whose subnet holds `peer` when `--tp-fabric mesh` is on (a switchless
+    /// triangle reaches each box through its own port); otherwise (or when no single device matches) the default.
+    pub fn open_toward(peer: std::net::IpAddr) -> Result<(Self, BulkEndpoint)> {
+        if crate::tp::fabric_mesh() {
+            if let std::net::IpAddr::V4(v4) = peer {
+                if let Some(dev) = crate::tp::mesh_dev_toward(v4) {
+                    let gid = crate::tp::resolve_gid_idx(&dev);
+                    return Self::open(&dev, gid);
+                }
+            }
+        }
+        Self::open_default()
+    }
+
     /// Open using the engine's auto-detected primary RoCEv2 device.
     pub fn open_default() -> Result<(Self, BulkEndpoint)> {
         let dev = crate::tp::rdma_dev();

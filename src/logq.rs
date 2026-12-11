@@ -672,7 +672,7 @@ mod h5_direct_print_baseline_tests {
             // OUT2 (2026-10-16): boot_report.rs = 2 — the dprintln!/deprintln! macro bodies
             // (direct println!/eprintln! behind the --log-level debug check; zero direct prints at normal).
             // SPLIT1 cluster.rs (57) -> per-file rows; the sum is 58 because pack_manifest_tests.rs (a moved test module, no cfg(test) wrapper in its own file) is counted raw (+1 print that sat inside the stripped module)
-            ("src/cluster/head.rs", 21), // VELO-FABRIC: +2 one-time boot deprintln! lines for RoCEv2 bulk RDMA active/fallback during weight sync. NAIVE: +1, the one-time `[head] Naive drafter manifest` boot line (ISSUES 98 drafter shipping)
+            ("src/cluster/head.rs", 22), // TP-MESH: +1 the one-time boot deprintln! `[head] mesh topology rank r: ...` (--tp-fabric mesh). VELO-FABRIC: +2 one-time boot deprintln! lines for RoCEv2 bulk RDMA active/fallback during weight sync. NAIVE: +1, the one-time `[head] Naive drafter manifest` boot line (ISSUES 98 drafter shipping)
             ("src/cluster/models.rs", 16),
             ("src/cluster/node.rs", 15), // VELO-FABRIC: +2 one-time boot deprintln! lines for RoCEv2 bulk RDMA active/fallback during weight sync. LS2: +1, the one-time `[node] N Engram head file(s) already staged` line at node boot (sync phase, once per session; the other node boot lines are direct too)
             ("src/cluster/mod.rs", 10),
@@ -1018,7 +1018,7 @@ mod h5_direct_print_baseline_tests {
         ("src/self_update.rs", 23), // SELFUPD: updater is an offline-exit path (no serving), direct prints intended
             // NAIVE history of src/main.rs: +33, the --probe-naive-* dispatches' NAIVE_*_FAIL exit-path lines, their usage expect()s' siblings, and the head/node Naive TP boot lines (probe/boot classes)
             // Conscious updates, not conversion misses.
-        ("src/tp.rs", 13),
+        ("src/tp.rs", 15), // TP-MESH: +2 — the `--rdma-dev` + `--tp-fabric mesh` FATAL (eprintln! then exit(2), like the ambiguous-pair FATAL) and the mesh-topology-already-installed WARNING (mirrors set_topology's)
             ("src/tp_bench/mod.rs", 37), // SPLIT1: the former tp_bench.rs row (75) now spans these three files
             ("src/tp_bench/nway.rs", 28),
             ("src/tp_bench/reduce_w4.rs", 10),

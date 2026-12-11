@@ -25,7 +25,9 @@ fn node_negotiate_bulk(s: &mut TcpStream) -> Result<Option<crate::net::bulk::Bul
     use crate::net::bulk::{BulkEndpoint, BulkLink};
     match recv_msg(s)? {
         Msg::BulkOffer { enabled: true, ep: head_ep } => {
-            match BulkLink::open_default().and_then(|(mut l, ep)| { l.connect(&head_ep)?; Ok((l, ep)) }) {
+            // TP-MESH: the port toward the head (the default device on the legacy fabric)
+            let opened = match s.peer_addr() { Ok(a) => BulkLink::open_toward(a.ip()), Err(_) => BulkLink::open_default() };
+            match opened.and_then(|(mut l, ep)| { l.connect(&head_ep)?; Ok((l, ep)) }) {
                 Ok((link, local_ep)) => {
                     send_msg(s, &Msg::BulkReply { ok: true, ep: local_ep })?;
                     crate::deprintln!("  [node] bulk RDMA active (RoCEv2 8x4 MiB ring + parallel HW SHA-256/write)");
@@ -149,7 +151,8 @@ pub(super) fn node_handle(mut s: TcpStream) -> Result<(PathBuf, Option<PathBuf>,
         }
         _ => bail!("expected Hello"),
     }
-    send_msg(&mut s, &Msg::Hello { version: binary_version(), role: "node".into(), hostname: hostname() })?;
+    let roce = if crate::tp::fabric_mesh() { crate::tp::mesh_local_entry() } else { String::new() };   // TP-MESH
+    send_msg(&mut s, &Msg::Hello { version: binary_version(), role: "node".into(), hostname: hostname(), roce })?;
 
     let (model_id, artifacts, draft_offer) = match recv_msg(&mut s)? {
         Msg::Manifest { model_id, artifacts, draft } => (model_id, artifacts, draft),
