@@ -148,8 +148,10 @@ pub trait Forward {
     fn lane_pos(&self, _lane: usize) -> Option<usize> { None }
     /// Called by the lane loop while it has nothing to do (the TP forward keeps its nodes awake).
     fn idle(&mut self) -> Result<()> { Ok(()) }
-    /// Leg MEM1: what the prefix pool may hold now, given the `pool_bytes` it holds and its configured `budget` (the TP forward
-    /// follows the box's free memory against the memory watchdog's floor); None = no change this time.
+    /// The forward owns prefix-pool pressure decisions. Between its samples, keep the current budget.
+    fn has_prefix_pool_governor(&self) -> bool { false }
+    /// Leg MEM1: what the prefix pool may hold now, given the `pool_bytes` it holds and its configured `budget`.
+    /// None means no new allowance. The engine's generic UMA policy serves forwards without a governor.
     fn pool_allowance(&mut self, _pool_bytes: u64, _budget: u64) -> Option<u64> { None }
     /// Leg MEM1: the device bytes a prefix state at `pos` positions takes (None = unknown: the engine takes it and the pool
     /// decides); the engine does not copy a state the pool has no room for.

@@ -433,6 +433,10 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
 /// Leg MEM1 / PFX2: the pool's budget from the forward's allowance (the box's free memory above the floor + reserve);
 /// any evicted device snapshots are freed and trimmed immediately so `MemAvailable` recovers before the next poll.
 fn govern(fwd: &mut dyn Forward, p: &mut PrefixPool, budget: u64) {
+    govern_with(fwd, p, budget, crate::prefix_pool::uma_pressure_deficit_live);
+}
+
+fn govern_with(fwd: &mut dyn Forward, p: &mut PrefixPool, budget: u64, uma_deficit: impl FnOnce() -> u64) {
     if let Some(a) = fwd.pool_allowance(p.bytes(), budget) {
         let ev = p.set_budget(a);
         if ev > 0 {
@@ -440,8 +444,8 @@ fn govern(fwd: &mut dyn Forward, p: &mut PrefixPool, budget: u64) {
             if let Err(e) = fwd.flush_frees() { crate::reprintln!("dsv41: flush_frees after governor eviction failed: {e:#}"); }
         }
         m::set(&m::PFX_BUDGET, p.budget());
-    } else if p.bytes() > (16 << 20) {
-        let deficit = crate::prefix_pool::uma_pressure_deficit_live();
+    } else if !fwd.has_prefix_pool_governor() && p.bytes() > (16 << 20) {
+        let deficit = uma_deficit();
         if deficit > 0 {
             let target = p.bytes().saturating_sub(deficit);
             let ev = p.set_budget(target);
@@ -994,3 +998,7 @@ fn end_rounds(fwd: &mut dyn Forward, pool: Option<&mut PrefixPool>, li: usize, s
     let _ = l.job.tx.send(Out::Done { finish: f, prompt_tokens: l.job.prompt.len(), completion_tokens: l.gen });
     true
 }
+
+#[cfg(test)]
+#[path = "engine_govern_tests.rs"]
+mod govern_tests;

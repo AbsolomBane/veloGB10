@@ -1511,12 +1511,16 @@ impl Forward for TpForward<'_, '_> {
     fn force(&mut self, lane: usize, drop: usize, tok: u32) -> Result<()> { self.op(Op::Force { lane, drop, tok }, None).map(|_| ()) }
     fn lane_pos(&self, lane: usize) -> Option<usize> { self.s.m.lanes.get(lane).map(|l| l.pos) }
 
+    fn has_prefix_pool_governor(&self) -> bool { true }
+
     fn pool_allowance(&mut self, pool_bytes: u64, budget: u64) -> Option<u64> {
         if self.dead { return None; }
-        let snap_max = super::mem::snap_bytes(self.s.m.cfg, self.max_seq);
-        let g = self.gov.get_or_insert_with(|| super::mem::Governor::new(budget, snap_max));
+        let g = self.gov.get_or_insert_with(|| {
+            super::mem::Governor::new(budget, super::mem::snap_bytes(self.s.m.cfg, self.max_seq))
+        });
         g.max = budget;
-        g.poll(pool_bytes)
+        // A failed initial MemAvailable read must not open the full pool while the watchdog is enabled.
+        g.poll(pool_bytes).or_else(|| (g.floor > 0 && g.last_allowance.is_none()).then_some(0))
     }
 
     fn state_bytes(&self, pos: usize) -> Option<u64> { Some(super::mem::snap_bytes(self.s.m.cfg, pos)) }
