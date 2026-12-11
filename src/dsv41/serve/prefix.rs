@@ -216,10 +216,21 @@ impl PrefixPool {
             self.entries.iter().enumerate().filter(|(_, e)| !e.snap.tail).min_by_key(|(_, e)| e.used).map(|(i, _)| i)
         };
         let Some(i) = victim else { return false };
+        self.evict_at(i);
+        true
+    }
+
+    fn evict_at(&mut self, i: usize) {
         let old = self.remove_at(i);
         self.evictions += 1;
         if old.snap.tail { self.tail_evictions += 1; }
-        true
+    }
+
+    /// Keep a tight single lane's cold-prefill checkpoints within the space left by its prompt-end state.
+    /// If that state cannot fit at all, keep the ordinary mid-prompt fallback.
+    pub(crate) fn room_before_tail(&self, mid: u64, tail: u64) -> bool {
+        tail <= self.budget / 2 || tail > self.budget
+            || self.bytes.saturating_add(mid).saturating_add(tail) <= self.budget
     }
 
     /// Leg PFX2: whether a state of `bytes` fits without evicting any `snap.tail == true` entry when `is_tail == false`,
@@ -248,6 +259,13 @@ impl PrefixPool {
     /// engine skips copying a duplicate snapshot on the GPU; if a weaker state exists, drops it first so its bytes are
     /// reclaimed before checking room or evicting other entries.
     pub fn prepare_insert_for_vl(&mut self, tokens: &[u32], spans: &[ImageSpanKey], bytes: u64, is_tail: bool, is_full: bool) -> bool {
+        self.prepare_insert_vl(tokens, spans, bytes, is_tail, is_full, false)
+    }
+
+    pub(crate) fn prepare_insert_vl(&mut self, tokens: &[u32], spans: &[ImageSpanKey], bytes: u64,
+                                    is_tail: bool, is_full: bool, prioritize_tail: bool) -> bool {
+        // A refused upgrade must leave an existing fallback intact.
+        if prioritize_tail && is_tail && bytes > self.budget { return false; }
         let pos = tokens.len();
         let min_pos = if is_tail { TAIL_MIN_POS } else { BLOCK };
         if pos < min_pos { return false; }
@@ -264,6 +282,19 @@ impl PrefixPool {
                 return false;
             }
             self.remove_at(i);
+        }
+        // When keeping both tails cannot fit even after discarding all mids, recycle the longest
+        // text-only ancestor first. The new state is a strict extension in the same attention mode.
+        if prioritize_tail && is_tail && spans.is_empty()
+            && self.tail_bytes.saturating_add(bytes) > self.budget
+        {
+            if let Some((i, _)) = self.entries.iter().enumerate()
+                .filter(|(_, e)| e.snap.tail && e.rule == rule && e.image_spans.is_empty()
+                        && e.snap.pos < pos && tokens.starts_with(&e.tokens))
+                .max_by_key(|(_, e)| e.snap.pos)
+            {
+                self.evict_at(i);
+            }
         }
         self.prepare_insert(bytes, is_tail)
     }

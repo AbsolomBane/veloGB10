@@ -1513,14 +1513,27 @@ impl Forward for TpForward<'_, '_> {
 
     fn has_prefix_pool_governor(&self) -> bool { true }
 
+    fn prioritizes_prefix_tail(&self) -> bool { self.s.m.world == 2 && self.lanes() == 1 }
+
     fn pool_allowance(&mut self, pool_bytes: u64, budget: u64) -> Option<u64> {
         if self.dead { return None; }
+        let prioritize = self.prioritizes_prefix_tail();
         let g = self.gov.get_or_insert_with(|| {
             super::mem::Governor::new(budget, super::mem::snap_bytes(self.s.m.cfg, self.max_seq))
         });
         g.max = budget;
+        let s = &mut self.s;
         // A failed initial MemAvailable read must not open the full pool while the watchdog is enabled.
-        g.poll(pool_bytes).or_else(|| (g.floor > 0 && g.last_allowance.is_none()).then_some(0))
+        g.poll(pool_bytes, None, prioritize.then_some(|| s.upkeep(Some(std::time::Duration::ZERO))))
+            .or_else(|| (g.floor > 0 && g.last_allowance.is_none()).then_some(0))
+    }
+
+    fn refresh_prefix_tail_allowance(&mut self, pool_bytes: u64, tail_bytes: u64) -> Option<u64> {
+        if self.dead || !self.prioritizes_prefix_tail() { return None; }
+        let g = self.gov.as_mut()?;
+        if tail_bytes > g.max { return None; }
+        let s = &mut self.s;
+        g.poll(pool_bytes, Some(tail_bytes), Some(|| s.upkeep(Some(std::time::Duration::ZERO))))
     }
 
     fn state_bytes(&self, pos: usize) -> Option<u64> { Some(super::mem::snap_bytes(self.s.m.cfg, pos)) }

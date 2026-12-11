@@ -193,6 +193,8 @@ pub fn trim(dev: &cudarc::driver::CudaDevice) {
 static PHASES: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
 static PARTS: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
 static TRIMS: AtomicU64 = AtomicU64::new(0);
+static PREFIX_RECLAIM: AtomicU64 = AtomicU64::new(0);
+static PREFIX_RECLAIM_GAIN: AtomicU64 = AtomicU64::new(0);
 static FLOOR: AtomicU64 = AtomicU64::new(0);
 static AVAIL: AtomicU64 = AtomicU64::new(0);
 static ALLOWANCE: AtomicU64 = AtomicU64::new(0);
@@ -305,23 +307,43 @@ impl Governor {
         Governor { floor: floor(), reserve: RESERVE + snap_max, max, every: Duration::from_millis(250), last: None, last_allowance: None, trimmed: None }
     }
 
-    /// The pool's allowance now (None between samples, or when the floor is off and nothing limits the pool).
-    pub fn poll(&mut self, pool_bytes: u64) -> Option<u64> {
-        if self.last.map_or(false, |t| t.elapsed() < self.every) { return None; }
+    /// Reclaim allocator slack before committing to a cut. A tail that does not fit the last sample may
+    /// request a fresh reading at the end of prefill. Both paths apply the same floor, reserve and cap.
+    pub fn poll(&mut self, pool_bytes: u64, tail_bytes: Option<u64>, reclaim: Option<impl FnOnce()>) -> Option<u64> {
+        self.poll_with(pool_bytes, tail_bytes, avail, reclaim)
+    }
+
+    fn poll_with(&mut self, pool_bytes: u64, tail_bytes: Option<u64>, mut read: impl FnMut() -> Option<u64>,
+                 reclaim: Option<impl FnOnce()>) -> Option<u64> {
+        if tail_bytes.is_none() && self.last.is_some_and(|t| t.elapsed() < self.every) { return None; }
         self.last = Some(Instant::now());
-        let a = avail()?;
+        let mut a = read()?;
+        let mut al = if self.floor == 0 { self.max } else { pool_allowance(pool_bytes, a, self.floor, self.reserve, self.max) };
+        let need = pool_bytes.max(tail_bytes.unwrap_or(0)).min(self.max);
+        if let Some(reclaim) = reclaim {
+            if al < need && self.trim_due(true, None) {
+                reclaim();
+                PREFIX_RECLAIM.fetch_add(1, Relaxed);
+                let mut gain = 0;
+                if let Some(after) = read() {
+                    gain = after.saturating_sub(a);
+                    a = after;
+                    al = pool_allowance(pool_bytes, a, self.floor, self.reserve, self.max);
+                }
+                PREFIX_RECLAIM_GAIN.store(gain, Relaxed);
+            }
+        }
         AVAIL.store(a, Relaxed);
         FLOOR.store(self.floor, Relaxed);
-        let al = if self.floor == 0 { self.max } else { pool_allowance(pool_bytes, a, self.floor, self.reserve, self.max) };
         ALLOWANCE.store(al, Relaxed);
         self.last_allowance = Some(al);
         Some(al)
     }
 
-    /// A trim is due after states were given back (at most once a second), or after `idle_every` without one.
-    pub fn trim_due(&mut self, evicted: bool, idle_every: Option<Duration>) -> bool {
+    /// At most one pressure trim per second, or a trim after `idle_every` without one.
+    pub fn trim_due(&mut self, pressure: bool, idle_every: Option<Duration>) -> bool {
         let since = self.trimmed.map_or(Duration::MAX, |t| t.elapsed());
-        let due = (evicted && since >= Duration::from_secs(1)) || idle_every.map_or(false, |e| since >= e);
+        let due = (pressure && since >= Duration::from_secs(1)) || idle_every.map_or(false, |e| since >= e);
         if due { self.trimmed = Some(Instant::now()); }
         due
     }
@@ -336,13 +358,15 @@ pub fn append(o: &mut String) {
     use std::fmt::Write as _;
     let _ = writeln!(o, "# HELP velogb10_dsv41_mem_bytes this rank's memory by part (device, Engram pinned / host, prefix states, host process)\n# TYPE velogb10_dsv41_mem_bytes gauge");
     if let Ok(p) = PARTS.lock() { for (n, b) in p.iter() { let _ = writeln!(o, "velogb10_dsv41_mem_bytes{{part=\"{n}\"}} {b}"); } }
-    let g: [(&str, &str, &str, u64); 9] = [
+    let g: [(&str, &str, &str, u64); 11] = [
         ("velogb10_dsv41_mem_floor_bytes", "gauge", "the memory watchdog's floor of MemAvailable (--mem-watchdog-gb)", FLOOR.load(Relaxed)),
         ("velogb10_dsv41_mem_available_bytes", "gauge", "the box's MemAvailable at the governor's last sample", AVAIL.load(Relaxed)),
         ("velogb10_dsv41_mem_pool_allowance_bytes", "gauge", "what the prefix pool may hold now (its states + free memory above floor + reserve, at most its budget)", ALLOWANCE.load(Relaxed)),
         ("velogb10_dsv41_mem_pressure_events_total", "counter", "times the prefix pool had to give states back because the box's free memory neared the floor", PRESSURE_EVENTS.load(Relaxed)),
         ("velogb10_dsv41_mem_pressure_evictions_total", "counter", "prefix states given back under memory pressure", PRESSURE_EVICTIONS.load(Relaxed)),
         ("velogb10_dsv41_mem_trims_total", "counter", "device pool + host heap trims (boot, after pressure, idle)", TRIMS.load(Relaxed)),
+        ("velogb10_dsv41_mem_prefix_reclaim_total", "counter", "governor trims attempted before giving up prefix capacity", PREFIX_RECLAIM.load(Relaxed)),
+        ("velogb10_dsv41_mem_prefix_reclaim_last_gain_bytes", "gauge", "positive change in MemAvailable across the latest governor trim (zero if unavailable)", PREFIX_RECLAIM_GAIN.load(Relaxed)),
         ("velogb10_dsv41_mem_arena_peak_bytes", "gauge", "the largest activation-arena use seen (per arena)", ARENA_PEAK.load(Relaxed)),
         ("velogb10_dsv41_mem_fit_predicted_bytes", "gauge", "the boot's memory-fit prediction of this rank's resident bytes (pool excluded)", PREDICTED.load(Relaxed)),
         ("velogb10_dsv41_mem_graphs_live", "gauge", "captured CUDA graphs this rank keeps", super::graph::live()),
@@ -393,6 +417,28 @@ mod tests {
         assert!(p2 > 3 * p5 && h2 > 3 * h5, "{p2} {h2} {p5} {h5}");
         // 2 GiB: ~7.9 M slots; the host index ~335 MB
         assert!(h2 > 300 * MIB && h2 < 360 * MIB, "{h2}");
+    }
+
+    #[test]
+    fn tp2_prefix_governor_trims_before_evicting_a_long_tail() {
+        let cfg = cfg();
+        let tail = snap_bytes(&cfg, 969_774) + 3_932_160;
+        let mut g = Governor::new(6 * GIB, snap_bytes(&cfg, 1_048_576));
+        g.floor = 3_500_000_000;
+        let before = 6_010_000_000;
+        let after = 6_080_000_000;
+        assert!(pool_allowance(tail, before, g.floor, g.reserve, g.max) < tail);
+
+        let mut reads = [before, after].into_iter();
+        let mut trims = 0;
+        let allowance = g.poll_with(tail, None, || reads.next(), Some(|| trims += 1)).unwrap();
+        assert_eq!(trims, 1);
+        assert_eq!(allowance, pool_allowance(tail, after, g.floor, g.reserve, g.max));
+        assert!(allowance >= tail);
+
+        let later = g.poll_with(0, Some(tail), || Some(6_682_242_816), Some(|| panic!("trim rate limit"))).unwrap();
+        assert_eq!(later, 635_474_944);
+        assert!(later < tail, "a genuinely insufficient free budget remains binding");
     }
 
     #[test]

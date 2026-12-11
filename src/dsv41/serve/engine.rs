@@ -438,12 +438,7 @@ fn govern(fwd: &mut dyn Forward, p: &mut PrefixPool, budget: u64) {
 
 fn govern_with(fwd: &mut dyn Forward, p: &mut PrefixPool, budget: u64, uma_deficit: impl FnOnce() -> u64) {
     if let Some(a) = fwd.pool_allowance(p.bytes(), budget) {
-        let ev = p.set_budget(a);
-        if ev > 0 {
-            crate::dsv41::tp::mem::pressure_evicted(ev);
-            if let Err(e) = fwd.flush_frees() { crate::reprintln!("dsv41: flush_frees after governor eviction failed: {e:#}"); }
-        }
-        m::set(&m::PFX_BUDGET, p.budget());
+        apply_governed_budget(fwd, p, a);
     } else if !fwd.has_prefix_pool_governor() && p.bytes() > (16 << 20) {
         let deficit = uma_deficit();
         if deficit > 0 {
@@ -461,6 +456,22 @@ fn govern_with(fwd: &mut dyn Forward, p: &mut PrefixPool, budget: u64, uma_defic
     }
 }
 
+fn apply_governed_budget(fwd: &mut dyn Forward, pool: &mut PrefixPool, allowance: u64) {
+    let ev = pool.set_budget(allowance);
+    if ev > 0 {
+        crate::dsv41::tp::mem::pressure_evicted(ev);
+        if let Err(e) = fwd.flush_frees() { crate::reprintln!("dsv41: flush_frees after governor eviction failed: {e:#}"); }
+    }
+    m::set(&m::PFX_BUDGET, pool.budget());
+}
+
+fn keep_mid_checkpoint(fwd: &dyn Forward, pool: &PrefixPool, mid: usize, prompt_end: usize) -> bool {
+    if !fwd.prioritizes_prefix_tail() { return true; }
+    let Some(tail_bytes) = fwd.state_bytes_for(prompt_end, true) else { return true; };
+    let mid_bytes = fwd.state_bytes_for(mid, false).unwrap_or(0);
+    pool.room_before_tail(mid_bytes, tail_bytes)
+}
+
 /// Leg PFX2 / VIS1: pre-evict and flush queued device frees BEFORE `fwd.snapshot` allocates on the GPU, skipping non-tail states
 /// that would displace a `tail == true` entry and skipping duplicate snapshots already covered by `(tokens, spans)`.
 fn take_snapshot(
@@ -476,8 +487,14 @@ fn take_snapshot(
     let min_pos = if is_tail { super::prefix::TAIL_MIN_POS } else { super::prefix::BLOCK };
     if pos < min_pos { return Ok(None); }
     let est = fwd.state_bytes_for(pos, is_tail).unwrap_or(0);
+    let prioritize_tail = is_tail && spans.is_empty() && fwd.prioritizes_prefix_tail();
+    if prioritize_tail && est > pool.budget() {
+        if let Some(a) = fwd.refresh_prefix_tail_allowance(pool.bytes(), est) {
+            apply_governed_budget(fwd, pool, a);
+        }
+    }
     let (ev0, len0) = (pool.evictions, pool.len());
-    if !pool.prepare_insert_for_vl(tokens, spans, est, is_tail, is_full) {
+    if !pool.prepare_insert_vl(tokens, spans, est, is_tail, is_full, prioritize_tail) {
         if pool.evictions > ev0 || pool.len() < len0 { fwd.flush_frees()?; }
         return Ok(None);
     }
@@ -771,10 +788,15 @@ fn prefill_chunk(fwd: &mut dyn Forward, pool: Option<&mut PrefixPool>, cfg: &Eng
         let is_tail = end == plen && fwd.has_tail_snaps();
         let is_full = end == plen || fwd.encoder_cone().is_none() || l.full.contains(&end);
         if let Some(pool) = pool {
-            if let Some(id) = take_snapshot(fwd, pool, li, &l.job.prompt[..end], &l.job.image_spans, is_tail, is_full)? {
-                if !is_tail { l.mid_snaps.push(id); }
+            let mut captured_tail = false;
+            if end == plen || !l.job.image_spans.is_empty() || keep_mid_checkpoint(fwd, pool, end, plen) {
+                if let Some(id) = take_snapshot(fwd, pool, li, &l.job.prompt[..end], &l.job.image_spans, is_tail, is_full)? {
+                    if is_tail { captured_tail = true; } else { l.mid_snaps.push(id); }
+                }
             }
-            if is_tail && !l.mid_snaps.is_empty() && pool.bytes().saturating_mul(2) > pool.budget() {
+            // If the tight single-lane path could not keep a tail, its mids are still the best fallback.
+            let keep_fallback = !captured_tail && l.job.image_spans.is_empty() && fwd.prioritizes_prefix_tail();
+            if is_tail && !keep_fallback && !l.mid_snaps.is_empty() && pool.bytes().saturating_mul(2) > pool.budget() {
                 let dropped = pool.prune_unhit_mid(&l.mid_snaps, 2);
                 l.mid_snaps.clear();
                 if dropped > 0 { fwd.flush_frees()?; }

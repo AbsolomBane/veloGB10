@@ -16,11 +16,21 @@ struct ForwardStub {
     restores: Vec<usize>,
     truncates: Vec<usize>,
     flushes: usize,
+    layout: Option<config::Dsv41Config>,
+    tail_allowance: Option<u64>,
+    captured: Vec<usize>,
 }
 
 impl ForwardStub {
     fn new(managed: bool, samples: Vec<Option<u64>>) -> Self {
-        Self { managed, samples: samples.into(), restores: Vec::new(), truncates: Vec::new(), flushes: 0 }
+        Self { managed, samples: samples.into(), restores: Vec::new(), truncates: Vec::new(), flushes: 0,
+               layout: None, tail_allowance: None, captured: Vec::new() }
+    }
+
+    fn long_tp() -> Self {
+        let mut fwd = Self::new(true, Vec::new());
+        fwd.layout = Some(config::Dsv41Config::from_value(&config::test_config_json(), None).unwrap());
+        fwd
     }
 }
 
@@ -28,11 +38,18 @@ impl Forward for ForwardStub {
     fn name(&self) -> &'static str { "cpu-prefix-governor-stub" }
     fn vocab(&self) -> usize { 129_280 }
     fn lanes(&self) -> usize { 1 }
-    fn max_seq_len(&self) -> usize { 524_288 }
-    fn prefill(&mut self, _: usize, _: usize, _: &[u32]) -> anyhow::Result<RowOut> { unreachable!("admission only") }
+    fn max_seq_len(&self) -> usize { if self.layout.is_some() { 1_048_576 } else { 524_288 } }
+    fn has_tail_snaps(&self) -> bool { self.layout.is_some() }
+    fn rounds(&self) -> bool { self.layout.is_some() }
+    fn prefill(&mut self, _: usize, _: usize, _: &[u32]) -> anyhow::Result<RowOut> {
+        assert!(self.layout.is_some(), "only the long-context stub prefills");
+        Ok(RowOut::default())
+    }
     fn step(&mut self, _: &[StepRow]) -> anyhow::Result<Vec<RowOut>> { unreachable!("admission only") }
-    fn snapshot(&mut self, _: usize, _: usize) -> anyhow::Result<Snapshot> {
-        unreachable!("the test seeds specific snapshots")
+    fn snapshot(&mut self, _: usize, pos: usize) -> anyhow::Result<Snapshot> {
+        let bytes = self.state_bytes_for(pos, true).expect("only the long-context stub captures a state");
+        self.captured.push(pos);
+        Ok(Snapshot { pos, bytes, data: Box::new(()), min_suffix: 0, tail: true })
     }
     fn restore(&mut self, _: usize, snap: &Snapshot) -> anyhow::Result<()> {
         self.restores.push(snap.pos);
@@ -48,6 +65,15 @@ impl Forward for ForwardStub {
     }
     fn release(&mut self, _: usize) {}
     fn has_prefix_pool_governor(&self) -> bool { self.managed }
+    fn prioritizes_prefix_tail(&self) -> bool { self.layout.is_some() }
+    fn refresh_prefix_tail_allowance(&mut self, _: u64, _: u64) -> Option<u64> {
+        self.tail_allowance.take()
+    }
+    fn state_bytes_for(&self, pos: usize, tail: bool) -> Option<u64> {
+        let cfg = self.layout.as_ref()?;
+        let taps = if tail { pos.min(TAP_ROWS) * cfg.dspark_targets.len() * cfg.hidden * 2 } else { 0 };
+        Some(mem::snap_bytes(cfg, pos) + taps as u64)
+    }
     fn pool_allowance(&mut self, _: u64, _: u64) -> Option<u64> {
         self.samples.pop_front().flatten()
     }
@@ -57,13 +83,17 @@ impl Forward for ForwardStub {
     }
 }
 
-fn admit_cached(fwd: &mut dyn Forward, pool: &mut PrefixPool, prompt: Vec<u32>) -> usize {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let job = Job {
+fn job(prompt: Vec<u32>, tx: tokio::sync::mpsc::UnboundedSender<Out>) -> Job {
+    Job {
         prompt, max_new: 64, min_tokens: 0, sampling: Sampling::default(), seed: 1, ignore_eos: false,
         starts_in_think: true, think_budget: None, schema: None, cancel: Arc::default(), tx, score: false,
         vl_types: Vec::new(), vl_images: Vec::new(), image_spans: Vec::new(),
-    };
+    }
+}
+
+fn admit_cached(fwd: &mut dyn Forward, pool: &mut PrefixPool, prompt: Vec<u32>) -> usize {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let job = job(prompt, tx);
     let mut cfg = EngineCfg::simple(1, vec![1]);
     cfg.prefix = Some((ASKED, MIN_KEEP));
     assert!(admit(fwd, Some(pool), &cfg, 0, job).is_ok());
@@ -134,4 +164,107 @@ fn forward_without_governor_still_applies_generic_uma_pressure() {
 
     govern_with(&mut fwd, &mut pool, ASKED, live_deficit_at_8gb);
     assert_eq!((pool.budget(), pool.bytes(), pool.tail_evictions, fwd.flushes), (0, 0, 1, 1));
+}
+
+const LONG: usize = 969_774;
+const RECOVERED: u64 = 1_206_093_056;
+const AFTER_TURN_3: u64 = 635_474_944;
+
+#[test]
+fn long_repeat_recaptures_a_tail_when_the_measured_allowance_recovers() {
+    let mut fwd = ForwardStub::long_tp();
+    let mut pool = PrefixPool::new(RECOVERED, MIN_KEEP);
+    let prompt = vec![42; LONG];
+    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true).unwrap().is_some());
+    assert_eq!(admit_cached(&mut fwd, &mut pool, prompt.clone()), LONG - 1);
+
+    // Pressure was sampled during the hit. It is safe to evict the restored copy from the pool.
+    fwd.samples.push_back(Some(AFTER_TURN_3));
+    govern_with(&mut fwd, &mut pool, ASKED, || panic!("TP owns its allowance"));
+    assert_eq!((pool.len(), pool.tail_evictions), (0, 1));
+
+    // The last prefill call finished before the normal governor tick. A fresh reading can admit
+    // a new prompt-end snapshot. Without the retry, prepare_insert refuses it under the stale cap.
+    fwd.tail_allowance = Some(RECOVERED);
+    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true).unwrap().is_some());
+    assert_eq!(admit_cached(&mut fwd, &mut pool, prompt.clone()), LONG - 1);
+
+    // The same prompt with its tail still present is a duplicate, even with no room for a second copy.
+    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true).unwrap().is_none());
+    assert_eq!(fwd.captured, [LONG, LONG]);
+}
+
+#[test]
+fn content_only_long_turns_roll_the_tail_between_requests_with_room_for_one() {
+    let mut fwd = ForwardStub::long_tp();
+    let mut pool = PrefixPool::new(RECOVERED, MIN_KEEP);
+    let mut prompt = vec![42; LONG];
+    let expected_turns = [(LONG, 0), (969_795, LONG), (969_818, 969_795)];
+    for (turn, (pos, cached)) in expected_turns.into_iter().enumerate() {
+        prompt.resize(pos, 50 + turn as u32);
+        assert_eq!(admit_cached(&mut fwd, &mut pool, prompt.clone()), cached);
+        if turn == 1 {
+            fwd.samples.push_back(Some(AFTER_TURN_3));
+            govern_with(&mut fwd, &mut pool, ASKED, || panic!("TP owns its allowance"));
+            fwd.tail_allowance = Some(RECOVERED);
+        }
+        assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true).unwrap().is_some());
+        assert_eq!(pool.positions(), [pos]);
+        assert_eq!(pool.bytes(), fwd.state_bytes_for(pos, true).unwrap());
+        assert!(pool.bytes() <= pool.budget());
+    }
+    assert_eq!(admit_cached(&mut fwd, &mut pool, prompt), 969_817);
+    assert_eq!(fwd.captured, [LONG, 969_795, 969_818]);
+}
+
+#[test]
+fn tight_tp_keeps_small_mids_and_leaves_room_for_the_prompt_tail() {
+    let fwd = ForwardStub::long_tp();
+    let mut pool = PrefixPool::new(1_050_000_000, MIN_KEEP);
+    assert!(keep_mid_checkpoint(&fwd, &pool, 131_072, LONG));
+    assert!(!keep_mid_checkpoint(&fwd, &pool, 524_288, LONG));
+    pool.set_budget(AFTER_TURN_3);
+    assert!(keep_mid_checkpoint(&fwd, &pool, 524_288, LONG), "keep a fallback if the tail itself cannot fit");
+}
+
+
+#[test]
+fn refused_long_tail_leaves_its_best_mid_checkpoint() {
+    let mut fwd = ForwardStub::long_tp();
+    let mut pool = PrefixPool::new(AFTER_TURN_3, MIN_KEEP);
+    let mut cfg = EngineCfg::simple(1, vec![1]);
+    cfg.prefix = Some((ASKED, MIN_KEEP));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut lane = admit(&mut fwd, None, &cfg, 0, job(vec![42; LONG], tx)).ok().unwrap();
+    let mid = 600_000;
+    let bytes = fwd.state_bytes_for(mid, false).unwrap();
+    let id = pool.insert_id(&lane.job.prompt[..mid], Snapshot {
+        pos: mid, bytes, data: Box::new(()), min_suffix: 2_541, tail: false,
+    }).unwrap();
+    lane.mid_snaps.push(id);
+    lane.plan = vec![LONG];
+    lane.pf_next = LONG - 1;
+
+    let mut lanes = [Some(lane)];
+    assert!(prefill_chunk(&mut fwd, Some(&mut pool), &cfg, &mut lanes, 0, true).unwrap().is_none());
+    assert_eq!(pool.positions(), [mid], "a failed tail must leave the reusable mid");
+    assert_eq!(pool.bytes(), bytes);
+    assert!(fwd.captured.is_empty());
+}
+
+#[test]
+fn rollover_prefers_the_strict_ancestor_to_an_unrelated_tail() {
+    let mut fwd = ForwardStub::long_tp();
+    let mut pool = PrefixPool::new(RECOVERED, MIN_KEEP);
+    let other = vec![73; 300_000];
+    let mut prompt = vec![42; LONG];
+    for tokens in [&other, &prompt] {
+        assert!(take_snapshot(&mut fwd, &mut pool, 0, tokens, &[], true, true).unwrap().is_some());
+    }
+    prompt.push(84);
+    assert_eq!(admit_cached(&mut fwd, &mut pool, prompt.clone()), LONG);
+    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true).unwrap().is_some());
+    assert_eq!(pool.positions(), [300_000, LONG + 1]);
+    assert_eq!(pool.tail_evictions, 1);
+    assert_eq!(fwd.flushes, 1, "the old tail must be freed before capture");
 }
