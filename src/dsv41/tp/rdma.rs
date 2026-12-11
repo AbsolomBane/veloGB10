@@ -173,33 +173,62 @@ pub fn dual_mode_of(raw: Option<&str>) -> DualMode {
 }
 const DUAL_MAGIC: u32 = 0xD41D_0A10;
 
-/// Agree over the primary link's control plane whether every rank can bring up rail 2. Returns the device and a
-/// one-line verdict; `None` + why = run single-rail (never a refusal: owner rule 8).
-fn dual_agree(rank: usize, _world: usize, pair_ok: bool) -> (Option<String>, String) {
+enum DualRail {
+    Single { dev: String, gid: i32 },
+    Mesh(Vec<(std::net::IpAddr, String, i32)>),
+}
+
+impl DualRail {
+    fn devices(&self) -> String {
+        match self {
+            Self::Single { dev, .. } => dev.clone(),
+            Self::Mesh(links) => links.iter().filter_map(|(_, dev, _)| {
+                (!dev.is_empty()).then_some(dev.as_str())
+            }).collect::<Vec<_>>().join(","),
+        }
+    }
+}
+
+/// Agree over the primary link before any rank starts dialing rail 2.
+/// Return the exact preflighted binding, or fall back to rail 1 on every rank.
+fn dual_agree(rank: usize, world: usize, pair_ok: bool) -> (Option<DualRail>, String) {
     let mode = dual_mode_of(crate::opts::get(crate::opt!("dsv41-dual-rail")).as_deref());
     if mode == DualMode::Off { return (None, "--dsv41-dual-rail off".into()); }
-    let devs = crate::tp::rdma_devs();
-    let dev2 = devs.get(1).cloned();
-    let mut local = if !pair_ok { Err("the dsv41 PDL exchange pair is not serving (--dsv41-xchg legacy or --tp-gpu-recv on)".to_string()) }
-                    else if crate::tp::topology_mesh().is_some() {
-        // TP-MESH: rail 2 binds each peer on its own local rail-2 device — preflight every one of them.
-        let d2 = crate::tp::mesh_local_devs(2);
-        if d2.is_empty() { Err("no active rail-2 RoCE device on this box (mesh)".to_string()) }
-        else { d2.iter().try_for_each(|d| crate::exl3_forward::xtp::rail_local_preflight(d, crate::tp::resolve_gid_idx(d)))
-                   .map_err(|e| format!("{e:#}")) }
-    } else if let Some(d) = &dev2 {
-        crate::exl3_forward::xtp::rail_local_preflight(d, crate::tp::resolve_gid_idx(d)).map_err(|e| format!("{e:#}"))
-    } else { Err(format!("only one RDMA device ({}) on this box", devs.join(","))) };
-    if let Err(e) = &mut local { *e = format!("rank {rank}: {e}"); }
+    let local = (|| -> Result<DualRail> {
+        ensure!(pair_ok, "the dsv41 PDL exchange pair is not serving (--dsv41-xchg legacy or --tp-gpu-recv on)");
+        if let Some(links) = crate::tp::mesh_peer_links(rank as i32, world as i32, 2)? {
+            for (peer, (_, dev, gid)) in links.iter().enumerate() {
+                if peer != rank {
+                    crate::exl3_forward::xtp::rail_local_preflight(dev, *gid)
+                        .with_context(|| format!("mesh rail 2 peer {peer}"))?;
+                }
+            }
+            return Ok(DualRail::Mesh(links));
+        }
+        let devs = crate::tp::rdma_devs();
+        let dev = devs.get(1).with_context(|| format!("only one RDMA device ({}) on this box", devs.join(",")))?;
+        let gid = crate::tp::resolve_gid_idx(dev);
+        crate::exl3_forward::xtp::rail_local_preflight(dev, gid)?;
+        Ok(DualRail::Single { dev: dev.clone(), gid })
+    })();
     let word = DUAL_MAGIC + local.is_ok() as u32;
     let all = crate::net::exchange_u32s_all(&[word, rank as u32], 4);
     match all {
-        Ok(all) if all.iter().all(|f| f[0] == DUAL_MAGIC + 1) && local.is_ok() => (dev2, format!("rail 2 = {} on every rank", devs[1])),
-        Ok(all) => {
-            let bad: Vec<String> = all.iter().enumerate().filter(|(_, f)| f[0] != DUAL_MAGIC + 1).map(|(r, _)| r.to_string()).collect();
-            (None, format!("no usable second rail on rank(s) {} ({}){}", bad.join(","), local.err().unwrap_or_else(|| "this rank is fine".into()),
-                           if mode == DualMode::On { "; --dsv41-dual-rail on asked for it: running on rail 1 only" } else { "" }))
-        }
+        Ok(all) => match local {
+            Ok(binding) if all.iter().all(|f| f[0] == DUAL_MAGIC + 1) => {
+                let why = format!("rail 2 = {} on every rank", binding.devices());
+                (Some(binding), why)
+            }
+            local => {
+                let bad: Vec<String> = all.iter().enumerate().filter(|(_, f)| f[0] != DUAL_MAGIC + 1).map(|(r, _)| r.to_string()).collect();
+                let why = match local {
+                    Err(e) => format!("rank {rank}: {e:#}"),
+                    Ok(_) => "this rank is fine".into(),
+                };
+                (None, format!("no usable second rail on rank(s) {} ({why}){}", bad.join(","),
+                               if mode == DualMode::On { "; --dsv41-dual-rail on asked for it: running on rail 1 only" } else { "" }))
+            }
+        },
         Err(e) => (None, format!("the rail-2 agreement failed ({e:#}): running on rail 1 only")),
     }
 }
@@ -432,20 +461,31 @@ impl RdmaXport {
             let (d2, why) = dual_agree(rank, world, pair_ok);
             match d2 {
                 None => (None, 0usize, 0usize, format!("dual rail OFF: {why}")),
-                Some(dev2) => {
-                    let gid2 = crate::tp::resolve_gid_idx(&dev2);
+                Some(rail2) => {
                     let min_bytes = kib(crate::opt!("dsv41-dual-rail-min-kib")).map_or(DUAL_MIN_BYTES, |k| k * 1024);
-                    let tcp = |r: Result<crate::net::TpLink>| r.with_context(|| format!("dsv41 dual rail: rail-2 ctx on {dev2}"));
+                    let tcp = |r: Result<crate::net::TpLink>| {
+                        r.with_context(|| format!("dsv41 dual rail: rail-2 ctx on {}", rail2.devices()))
+                    };
+                    let connect_nway = |port, bytes, uniform| {
+                        let (rank, world) = (rank as i32, world as i32);
+                        match &rail2 {
+                            DualRail::Mesh(links) if uniform => crate::net::TpLink::connect_mesh_uniform(rank, world, links, port, bytes),
+                            DualRail::Mesh(links) => crate::net::TpLink::connect_mesh(rank, world, links, port, bytes),
+                            DualRail::Single { dev, gid } => {
+                                let ips = crate::tp::resolve_topology(world)?;
+                                let connect = if uniform { crate::net::TpLink::connect_nway_uniform } else { crate::net::TpLink::connect_nway };
+                                connect(rank, world, &ips, port, dev, *gid, bytes)
+                            }
+                        }
+                    };
                     let (mut l2, how, core, p2_link) = if world >= 3 {
                         let base = crate::exl3_forward::xtp::dual_single_nway_base(world as i32)?;
-                        let ips = crate::tp::resolve_topology(world as i32)?;
-                        let l = tcp(crate::net::TpLink::connect_nway_uniform(rank as i32, world as i32, &ips, base, &dev2, gid2, single_cap))?;
+                        let l = tcp(connect_nway(base, single_cap, true))?;
                         if world.is_power_of_two() {
-                            // Phase 1D + Phase 2: also bring up the rail-2 primary tree twin so world-4/8 Pipe (wide/prefill)
-                            // and world-4/8 dual-rail RS+AG use BOTH RoCE rails (dedicated proxy on core TP_DUAL2_PROXY_CORE = 18).
+                            // Bring up the second-rail primary tree twin for the world-4/8 pipeline and RS+AG schedules.
                             let p2_base = crate::exl3_forward::xtp::rail2_nway_base(world as i32)?;
-                            let mut lp2 = crate::net::TpLink::connect_nway(rank as i32, world as i32, &ips, p2_base, &dev2, gid2, crate::tp::TP_SLOT_BYTES)
-                                .with_context(|| format!("dsv41 dual rail: rail-2 primary tree twin on {dev2} (TCP base {p2_base})"))?;
+                            let mut lp2 = tcp(connect_nway(p2_base, crate::tp::TP_SLOT_BYTES, false))
+                                .with_context(|| format!("dsv41 dual rail: primary tree twin (TCP base {p2_base})"))?;
                             lp2.set_payload(row_bytes, true).context("dual rail primary twin net_set_payload")?;
                             lp2.set_parent(addr);
                             let p2_c = lp2.ctx_device_ptr();
@@ -462,9 +502,12 @@ impl RdmaXport {
                              TP_DUAL_PROXY_CORE, None)
                         }
                     } else {
+                        let DualRail::Single { dev, gid } = &rail2 else {
+                            anyhow::bail!("dsv41 dual rail: mesh requires world > 2");
+                        };
                         let port = crate::tp::TP_PORT + TP_DUAL2_PORT_OFF;
                         if rank != 0 { std::thread::sleep(std::time::Duration::from_millis(300)); }
-                        let l = tcp(crate::net::TpLink::connect(rank as i32, if rank == 0 { "" } else { &peer_ip }, port, &dev2, gid2, crate::tp::TP_SLOT_BYTES))?;
+                        let l = tcp(crate::net::TpLink::connect(rank as i32, if rank == 0 { "" } else { &peer_ip }, port, dev, *gid, crate::tp::TP_SLOT_BYTES))?;
                         (l, format!("primary twin, TCP {port}"), TP_DUAL2_PROXY_CORE, None)
                     };
                     l2.set_payload(if world >= 3 { single_cap } else { row_bytes }, true).context("dual rail net_set_payload")?;
@@ -480,7 +523,7 @@ impl RdmaXport {
                     crate::net::spawn_proxy_aux(a2, core);
                     dev.synchronize()?;
                     let (p2_c, p2_a) = match p2_link { Some((pc, pa)) => (Some(pc), pa), None => (None, 0usize) };
-                    (Some(Dual { ctx: c2, pctx: p2_c, min_bytes, dev: dev2.clone() }), a2, p2_a,
+                    (Some(Dual { ctx: c2, pctx: p2_c, min_bytes, dev: rail2.devices() }), a2, p2_a,
                      format!("dual rail ON: {why}; {how}; exchanges of >= {} KiB are split in two 16 B-aligned halves, one per rail", min_bytes / 1024))
                 }
             }

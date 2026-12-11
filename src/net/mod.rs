@@ -779,7 +779,6 @@ impl TpLink {
     pub fn connect_nway(rank: i32, world: i32, peer_ips: &[IpAddr], tcp_port: u16, dev: &str,
                         gid_idx: i32, slot_bytes: usize) -> anyhow::Result<Self> {
         anyhow::ensure!(world >= 2, "connect_nway: world must be >= 2");
-        push_net_opts();
         anyhow::ensure!(peer_ips.len() >= world as usize, "connect_nway: peer_ips too short");
         // TP-MESH: with a mesh topology installed (head: --tp-fabric mesh + the nodes' Hello; node: the shipped
         // config) every peer is bound on its own local device of `dev`'s rail; the legacy `peer_ips` / `dev` /
@@ -789,6 +788,7 @@ impl TpLink {
                 return Self::connect_mesh(rank, world, &links, tcp_port, slot_bytes);
             }
         }
+        push_net_opts();
         let dev_c = CString::new(dev)?;
         let cstrs: Vec<CString> = peer_ips
             .iter()
@@ -809,9 +809,10 @@ impl TpLink {
 
     /// TP-MESH: the N-way bring-up with a per-peer local device (`links[p]` = (peer address, local device, gid
     /// index); entry [rank] unused).
-    fn connect_mesh(rank: i32, world: i32, links: &[(IpAddr, String, i32)], tcp_port: u16,
+    pub(crate) fn connect_mesh(rank: i32, world: i32, links: &[(IpAddr, String, i32)], tcp_port: u16,
                     slot_bytes: usize) -> anyhow::Result<Self> {
         anyhow::ensure!(links.len() >= world as usize, "connect_mesh: {} links for world {world}", links.len());
+        push_net_opts();
         let ips: Vec<CString> = links.iter().take(world as usize).map(|(ip, _, _)| CString::new(ip.to_string()))
             .collect::<Result<_, _>>()?;
         let devs: Vec<CString> = links.iter().take(world as usize).map(|(_, d, _)| CString::new(d.as_str()))
@@ -837,8 +838,17 @@ impl TpLink {
     pub fn connect_nway_uniform(rank: i32, world: i32, peer_ips: &[IpAddr], tcp_port: u16, dev: &str,
                                 gid_idx: i32, slot_bytes: usize) -> anyhow::Result<Self> {
         anyhow::ensure!((3..=8).contains(&world), "the single-stage reduce ctx requires world in 3..=8 (got {world})");
+        Self::with_oneshot_uniform(|| Self::connect_nway(rank, world, peer_ips, tcp_port, dev, gid_idx, slot_bytes))
+    }
+
+    pub(crate) fn connect_mesh_uniform(rank: i32, world: i32, links: &[(IpAddr, String, i32)], tcp_port: u16,
+                                      slot_bytes: usize) -> anyhow::Result<Self> {
+        Self::with_oneshot_uniform(|| Self::connect_mesh(rank, world, links, tcp_port, slot_bytes))
+    }
+
+    fn with_oneshot_uniform(connect: impl FnOnce() -> anyhow::Result<Self>) -> anyhow::Result<Self> {
         unsafe { net_set_oneshot_uniform_once(1) };
-        let r = Self::connect_nway(rank, world, peer_ips, tcp_port, dev, gid_idx, slot_bytes);
+        let r = connect();
         unsafe { net_set_oneshot_uniform_once(0) };     // never leak the request past this bring-up
         let l = r?;
         anyhow::ensure!(l.oneshot_on(), "the single-stage reduce ctx did not come up one-shot (shim/option mismatch)");

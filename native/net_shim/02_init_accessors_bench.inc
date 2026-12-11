@@ -55,7 +55,7 @@ NetCtx* net_init(int rank, int world, const char* const* peer_ips, int n_peers,
 // device (and that device's GID index) its QP must live on — a switchless triangle reaches each
 // peer through its own port. `peer_devs[p]` / `peer_gids[p]` are indexed by PEER RANK (entry [rank]
 // unused). The first distinct device in rank order becomes device 0 (the legacy field set); the same
-// host buffer is registered on every device in use. One distinct device = the legacy ctx exactly.
+// host buffer is registered on every device in use.
 NetCtx* net_init_mesh(int rank, int world, const char* const* peer_ips,
                       const char* const* peer_devs, const int* peer_gids, int n_peers,
                       int tcp_port, int fp32_capacity_bytes, int payload_bytes) {
@@ -388,7 +388,8 @@ static NetCtx* net_init_nway(int rank, int world, const char* const* peer_ips,
     if (pow2) { while ((1 << c->rounds) < world) c->rounds++; }
     // P3-1 / Velo-Fabric arbitrary-W (TP3/TP6): non-power-of-two worlds have no XOR doubling tree
     // (rounds = 0) and always run in uniform all-peers one-shot / all-to-all mode.
-    c->oneshot_uniform = ((world >= 3 && g_oneshot_uniform_once) || (!pow2 && world > 2)) ? 1 : 0;
+    const int dedicated_oneshot = world >= 3 && g_oneshot_uniform_once;
+    c->oneshot_uniform = dedicated_oneshot || (!pow2 && world > 2);
     g_oneshot_uniform_once = 0;                                                            // consumed: never leaks to the next init
     c->oneshot = ((world == 4 && g_opt_oneshot) || c->oneshot_uniform) ? 1u : 0u;
     if (c->oneshot_uniform) LOGE("TP-4F2 SINGLE-STAGE REDUCE CTX (world=%d): uniform one-shot all-peers push, "
@@ -555,9 +556,9 @@ static NetCtx* net_init_nway(int rank, int world, const char* const* peer_ips,
     }
     if (c->ndev > 1) LOGE("TP-MESH: %d local devices (dev0 %s gid %d)", c->ndev, dev_name, gid_idx);
 
-    // Phase 1C: for oneshot_uniform (100% proxy-owned, no control-plane traffic on its QPs),
-    // allocate a lock-free IBV_THREAD_DOMAIN parent domain so ibv_wr_* posts skip per-QP spinlocks.
-    if (c->oneshot_uniform) {
+    // Only the dedicated legacy one-shot link is proxy-only. Mesh and primary N-way links use
+    // normal PDs so verbs serializes host control posts against the proxy's hot-path posts.
+    if (dedicated_oneshot && !peer_devs) {
         struct ibv_td_init_attr tda; memset(&tda, 0, sizeof(tda));
         c->td = ibv_alloc_td(c->ctx, &tda);
         if (c->td) {
@@ -568,19 +569,6 @@ static NetCtx* net_init_nway(int rank, int world, const char* const* peer_ips,
         }
     }
     struct ibv_pd* qp_pd = c->td_pd ? c->td_pd : c->pd;
-    if (c->oneshot_uniform) {
-        for (int d = 1; d < c->ndev; d++) {
-            NetDevRes* x = &c->xdev[d];
-            struct ibv_td_init_attr tda; memset(&tda, 0, sizeof(tda));
-            x->td = ibv_alloc_td(x->ctx, &tda);
-            if (x->td) {
-                struct ibv_parent_domain_init_attr pda; memset(&pda, 0, sizeof(pda));
-                pda.pd = x->pd; pda.td = x->td;
-                x->td_pd = ibv_alloc_parent_domain(x->ctx, &pda);
-                if (!x->td_pd) { ibv_dealloc_td(x->td); x->td = NULL; }
-            }
-        }
-    }
 
     // One QP per peer. The lower rank listens, the higher connects (deterministic, matches tcp_exchange).
     for (int p = 0; p < world; p++) {
@@ -593,7 +581,7 @@ static NetCtx* net_init_nway(int rank, int world, const char* const* peer_ips,
         NetDevRes* px = pd_i ? &c->xdev[pd_i] : NULL;
         struct ibv_context* p_ctx  = px ? px->ctx : c->ctx;
         struct ibv_pd*      p_pd   = px ? px->pd  : c->pd;
-        struct ibv_pd*      p_qppd = px ? (px->td_pd ? px->td_pd : px->pd) : qp_pd;
+        struct ibv_pd*      p_qppd = px ? px->pd : qp_pd;
         struct ibv_cq*      p_cqs  = px ? px->cq_send    : c->cq_send;
         struct ibv_cq*      p_cqr  = px ? px->cq_startup : c->cq_startup;
         struct ibv_mr*      p_mr   = px ? px->mr  : c->mr;

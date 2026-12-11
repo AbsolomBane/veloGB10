@@ -893,19 +893,22 @@ static inline struct ibv_cq* peer_cq_send(NetCtx* c, int peer_rank)    { return 
 static inline struct ibv_cq* control_cq_send(NetCtx* c)    { return (c->world == 2) ? c->cq_send    : peer_cq_send(c, control_peer_rank(c)); }
 static inline struct ibv_cq* control_cq_startup(NetCtx* c) { return (c->world == 2) ? c->cq_startup : dev_cq_startup(c, peer_dev(c, control_peer_rank(c))); }
 
-// Poll the send CQs of EVERY device of the ctx into `wc` (at most `max` entries), round-robin over the
-// devices from a rotating start so no device's CQ starves. Returns the number of CQEs (0..max) or -1 on a
-// poll error. One device = exactly `ibv_poll_cq(c->cq_send, max, wc)`.
-static int poll_send_cqs(NetCtx* c, int max, struct ibv_wc* wc) {
+// Rotate the first device so a busy CQ cannot starve the others. Return any CQEs already
+// collected even when a later poll fails; the caller must process the batch and abort on error.
+static int poll_send_cqs(NetCtx* c, int max, struct ibv_wc* wc, int* poll_error) {
     const int nd = net_ndev(c);
-    if (nd == 1) return ibv_poll_cq(c->cq_send, max, wc);
     static __thread unsigned rot = 0;
-    const int start = (int)(rot++ % (unsigned)nd);
+    const int start = nd == 1 ? 0 : (int)(rot++ % (unsigned)nd);
     int got = 0;
+    *poll_error = 0;
     for (int k = 0; k < nd && got < max; k++) {
         const int d = (start + k) % nd;
         int n = ibv_poll_cq(dev_cq_send(c, d), max - got, wc + got);
-        if (n < 0) return -1;
+        if (n < 0) {
+            LOGE("send CQ poll failed on local device %d (rc=%d)", d, n);
+            *poll_error = n;
+            break;
+        }
         got += n;
     }
     return got;

@@ -390,7 +390,7 @@ static int post_range_oneshot(NetCtx* c, uint64_t e) {
 
         int rc;
         if (pl->qpx) {
-            // Phase 1C fast path: lock-free IBV_THREAD_DOMAIN + ibv_wr_* (no memset, no QP spinlock, BlueFlame inline for <=max_inline).
+            // Extended verbs post the pair together, with BlueFlame inline for small payloads.
             struct ibv_qp_ex* qpx = pl->qpx;
             uint64_t pay_raddr = oneshot_peer_recv_raddr(c, p, e);
             uint64_t cm_raddr = peer_committed_raddr(c, p);
@@ -455,16 +455,16 @@ static int post_range_oneshot(NetCtx* c, uint64_t e) {
     return 1;
 }
 
-// N-way non-blocking CQ drain (world > 2). All per-peer QPs share cq_send; the CQE's wr_id IS the
-// epoch, and the epoch maps to a peer via the round schedule. Publish each QP's retirement into its own
-// `tx_retired[p]` line (per-QP in-order retirement -> the I3 reuse gate keys the PREVIOUS slot owner).
+// N-way non-blocking send CQ drain. Decode the peer and epoch from each CQE and publish
+// retirement to `tx_retired[p]` so the reuse gate can check the previous slot owner.
 static int drain_cq_nway(NetCtx* c) {
     struct ibv_wc wc[32];
     // TP-MESH: every device's send CQ (one device = exactly the old single ibv_poll_cq). A peer's CQEs
     // come only from its own device's CQ, in per-QP order, so the per-peer `hi[p]` maxima below and the
     // TP_XCHG_WR_ID count are the same whether the batch came from one CQ or from several.
-    int n = poll_send_cqs(c, 32, wc);
-    if (n <= 0) return 0;
+    int poll_error;
+    int n = poll_send_cqs(c, 32, wc, &poll_error);
+    if (n == 0 && !poll_error) return 0;
     uint64_t hi[TP_NWAY_MAX_WORLD];
     memset(hi, 0, sizeof(hi));
     for (int i = 0; i < n; i++) {
@@ -500,6 +500,10 @@ static int drain_cq_nway(NetCtx* c) {
     if (global_hi) {
         c->retired_epochs = global_hi;
         if (c->ts_on) stamp(c, global_hi, TP_CTS_CQE, now_ns());
+    }
+    if (poll_error) {
+        tp_set_abort(c, 4);
+        return -1;
     }
     return n;
 }

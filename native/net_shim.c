@@ -135,8 +135,6 @@ typedef struct NetDevRes {
     union ibv_gid       gid;
     struct ibv_context* ctx;
     struct ibv_pd*      pd;
-    struct ibv_td*      td;
-    struct ibv_pd*      td_pd;
     struct ibv_cq*      cq_send;
     struct ibv_cq*      cq_startup;
     struct ibv_mr*      mr;

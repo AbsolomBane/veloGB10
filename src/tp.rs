@@ -907,11 +907,6 @@ pub fn rail_of_dev(dev: &str) -> u8 {
         .unwrap_or(1)
 }
 
-/// The local devices of `rail` (mesh preflights check every one the links may bind).
-pub fn mesh_local_devs(rail: u8) -> Vec<String> {
-    local_roce_inventory().iter().filter(|l| l.rail == rail).map(|l| l.dev.clone()).collect()
-}
-
 /// The rail-1 local device whose subnet holds `peer` (mesh bulk shipping toward one node / the head).
 pub fn mesh_dev_toward(peer: std::net::Ipv4Addr) -> Option<String> {
     let hits: Vec<&LocalRoce> = local_roce_inventory().iter().filter(|l| l.rail == 1 && l.holds(peer)).collect();
@@ -1479,6 +1474,20 @@ mod mesh_tests {
                          lr("roceP2p1s0f0", 2, "10.10.12.2"), lr("roceP2p1s0f1", 2, "10.10.13.2")];
         let h = resolve_mesh_peers(&dell1, &t, 0, 1).unwrap();
         assert_eq!(h, vec![None, Some((ip("10.10.2.1"), "rocep1s0f0".into())), Some((ip("10.10.3.1"), "rocep1s0f1".into()))]);
+    }
+
+    #[test]
+    fn incomplete_triangle_rejects_rail_2_while_rail_1_still_resolves() {
+        let local = vec![lr("rocep1s0f0", 1, "10.10.2.2"),
+                         lr("rocep1s0f1", 1, "10.10.3.2"),
+                         lr("roceP2p1s0f1", 2, "10.10.13.2")];
+        let mut topo = triangle();
+        topo[0].retain(|addr| *addr != ip("10.10.12.2"));
+        topo[1].retain(|addr| *addr != ip("10.10.12.1"));
+
+        assert!(resolve_mesh_peers(&local, &topo, 0, 1).is_ok());
+        let err = resolve_mesh_peers(&local, &topo, 0, 2).unwrap_err();
+        assert!(err.to_string().contains("rank 0 rail 2: no local device shares a subnet with peer 1"), "{err}");
     }
 
     #[test]

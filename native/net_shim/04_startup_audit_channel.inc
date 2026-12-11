@@ -389,11 +389,16 @@ int net_exchange_all_peers(NetCtx* c, int nbytes, uint64_t deadline_ns) {
     uint64_t s_last_probe = s_t0;
     for (;;) {
         if (!__atomic_load_n(&c->proxy_running, __ATOMIC_ACQUIRE)) {
-            struct ibv_wc wc[16]; int n = poll_send_cqs(c, 16, wc);   // TP-MESH: sends to every peer -> every device
-            if (n < 0) { LOGE("exchange_all poll_cq"); return -1; }
+            struct ibv_wc wc[16];
+            int poll_error;
+            int n = poll_send_cqs(c, 16, wc, &poll_error);
             for (int i = 0; i < n; i++) {
                 if (wc[i].status != IBV_WC_SUCCESS) { LOGE("exchange_all send wc %d", wc[i].status); return -3; }
                 if (wc[i].wr_id == TP_XCHG_WR_ID) got_sends++;
+            }
+            if (poll_error) {
+                tp_set_abort(c, 4);
+                return -1;
             }
         } else {
             uint64_t cur = __atomic_load_n(&c->xchg_send_seq, __ATOMIC_ACQUIRE);
@@ -486,8 +491,6 @@ void net_shutdown(NetCtx* c) {
         NetDevRes* xd = &c->xdev[d];
         if (xd->cq_send) ibv_destroy_cq(xd->cq_send);
         if (xd->cq_startup) ibv_destroy_cq(xd->cq_startup);
-        if (xd->td_pd) ibv_dealloc_pd(xd->td_pd);
-        if (xd->td) ibv_dealloc_td(xd->td);
         if (xd->pd) ibv_dealloc_pd(xd->pd);
         if (xd->ctx) ibv_close_device(xd->ctx);
     }
