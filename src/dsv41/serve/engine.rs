@@ -493,13 +493,20 @@ fn take_snapshot(
             apply_governed_budget(fwd, pool, a);
         }
     }
+    let live_budget = fwd.prefix_snapshot_budget(pool.bytes(), pos, est);
+    if live_budget.is_some_and(|budget| est == 0 || est > budget) { return Ok(None); }
+    let budget = live_budget.map_or(pool.budget(), |live| live.min(pool.budget()));
     let (ev0, len0) = (pool.evictions, pool.len());
-    if !pool.prepare_insert_vl(tokens, spans, est, is_tail, is_full, prioritize_tail) {
+    if !pool.prepare_insert_vl(tokens, spans, est, is_tail, is_full, prioritize_tail, budget) {
         if pool.evictions > ev0 || pool.len() < len0 { fwd.flush_frees()?; }
         return Ok(None);
     }
     if pool.evictions > ev0 || pool.len() < len0 {
         fwd.flush_frees()?;
+    }
+    // The projected budget could count evicted bytes still retained by the driver.
+    if live_budget.is_some() && fwd.prefix_snapshot_budget(0, pos, est).unwrap_or(0) < est {
+        return Ok(None);
     }
     let snap = fwd.snapshot(li, pos)?;
     let id = pool.insert_id_vl(tokens, spans, snap);

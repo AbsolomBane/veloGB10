@@ -1367,14 +1367,16 @@ pub struct TpForward<'a, 'b> {
     pf_vl: Vec<Option<(Vec<i8>, Vec<crate::dsv41::vision::preproc::PreparedImage>)>>,
     /// leg MEM1: the prefix pool's allowance from the box's free memory (created on the lane loop's first ask)
     gov: Option<super::mem::Governor>,
+    reserve_snap: bool,
 }
 
 impl<'a, 'b> TpForward<'a, 'b> {
     pub fn new(s: &'b mut TpServe<'a>, vocab: usize, max_seq: usize) -> Self {
         let n = s.m.lanes.len();
+        let reserve_snap = s.m.world != 2 || n != 1 || opt("dsv41-prefix-reserve-snap").as_deref() != Some("off");
         TpForward { s, vocab, max_seq, free_q: Arc::new(Mutex::new(Vec::new())), next_id: 1, dead: false, cfg_min_suffix: crate::dsv41::ced::schedule::MIN_KEEP,
                     pf_total: vec![None; n], pf_first: vec![true; n], pf_full_at: vec![None; n], pf_ahead: vec![Vec::new(); n],
-                    pf_vl: (0..n).map(|_| None).collect(), gov: None }
+                    pf_vl: (0..n).map(|_| None).collect(), gov: None, reserve_snap }
     }
 
     /// Encode any uncached images (`img.end > cached`) on Rank 0's GPU and populate `vl_aligner` + `vl_row_ops`.
@@ -1415,13 +1417,15 @@ impl<'a, 'b> TpForward<'a, 'b> {
     /// The pool's allowance at the end of the boot and the line that says it (None = the asked budget fits).
     pub fn pool_line(&mut self, budget: u64) -> Option<String> {
         let snap_max = super::mem::snap_bytes(self.s.m.cfg, self.max_seq);
-        let g = self.gov.get_or_insert_with(|| super::mem::Governor::new(budget, snap_max));
+        let g = self.gov.get_or_insert_with(|| super::mem::Governor::new(budget, snap_max, self.reserve_snap));
         let free = super::mem::avail()?;
-        if g.floor == 0 { return None; }
+        if !g.limits_pool() { return None; }
         let a = super::mem::pool_allowance(0, free, g.floor, g.reserve, budget);
         if a >= budget { return None; }
         let gb = |b: u64| b as f64 / 1e9;
-        Some(format!("prefix pool: {:.1} GB of the asked {:.1} GB for now: this box has {:.1} GB free, and the pool keeps {:.1} GB above the {:.1} GB memory-watchdog floor (one 1.5 GB reserve + one state of the longest context); it grows as memory frees up and gives states back before the floor (velogb10_dsv41_mem_*)",
+        let reserve = if self.reserve_snap { "one 1.5 GB reserve + one state of the longest context" }
+                      else { "1.5 GiB reserve with live headroom checks before snapshot copies" };
+        Some(format!("prefix pool: {:.1} GB of the asked {:.1} GB for now: this box has {:.1} GB free, and the pool keeps {:.1} GB above the {:.1} GB memory-watchdog floor ({reserve}); it grows as memory frees up and gives states back before the floor (velogb10_dsv41_mem_*)",
                      gb(a), gb(budget), gb(free), gb(g.reserve), gb(g.floor)))
     }
 
@@ -1432,7 +1436,7 @@ impl<'a, 'b> TpForward<'a, 'b> {
         let n = ids.len();
         for id in ids { self.op(Op::Free { id }, None)?; }
         if n > 0 && trim_tight {
-            let tight = self.gov.as_ref().map_or(true, |g| g.floor > 0 && g.last_allowance.map_or(true, |a| a < g.max));
+            let tight = !self.reserve_snap || self.gov.as_ref().map_or(true, |g| g.floor > 0 && g.last_allowance.map_or(true, |a| a < g.max));
             if tight { self.s.upkeep(Some(std::time::Duration::ZERO)); }
         }
         Ok(n)
@@ -1519,13 +1523,13 @@ impl Forward for TpForward<'_, '_> {
         if self.dead { return None; }
         let prioritize = self.prioritizes_prefix_tail();
         let g = self.gov.get_or_insert_with(|| {
-            super::mem::Governor::new(budget, super::mem::snap_bytes(self.s.m.cfg, self.max_seq))
+            super::mem::Governor::new(budget, super::mem::snap_bytes(self.s.m.cfg, self.max_seq), self.reserve_snap)
         });
         g.max = budget;
         let s = &mut self.s;
         // A failed initial MemAvailable read must not open the full pool while the watchdog is enabled.
         g.poll(pool_bytes, None, prioritize.then_some(|| s.upkeep(Some(std::time::Duration::ZERO))))
-            .or_else(|| (g.floor > 0 && g.last_allowance.is_none()).then_some(0))
+            .or_else(|| (g.limits_pool() && g.last_allowance.is_none()).then_some(0))
     }
 
     fn refresh_prefix_tail_allowance(&mut self, pool_bytes: u64, tail_bytes: u64) -> Option<u64> {
@@ -1534,6 +1538,14 @@ impl Forward for TpForward<'_, '_> {
         if tail_bytes > g.max { return None; }
         let s = &mut self.s;
         g.poll(pool_bytes, Some(tail_bytes), Some(|| s.upkeep(Some(std::time::Duration::ZERO))))
+    }
+
+    fn prefix_snapshot_budget(&mut self, pool_bytes: u64, pos: usize, bytes: u64) -> Option<u64> {
+        if self.reserve_snap { return None; }
+        if self.dead { return Some(0); }
+        let Some(g) = self.gov.as_mut() else { return Some(0); };
+        let s = &mut self.s;
+        g.snapshot_budget(pool_bytes, pos, bytes, super::mem::avail, || s.upkeep(Some(std::time::Duration::ZERO)))
     }
 
     fn state_bytes(&self, pos: usize) -> Option<u64> { Some(super::mem::snap_bytes(self.s.m.cfg, pos)) }

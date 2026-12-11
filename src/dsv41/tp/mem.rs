@@ -299,13 +299,16 @@ pub fn pool_allowance(pool_bytes: u64, avail: u64, floor: u64, reserve: u64, max
 }
 
 /// The head's governor: samples MemAvailable at most every `every` and returns the pool's allowance.
-pub struct Governor { pub floor: u64, pub reserve: u64, pub max: u64, every: Duration, last: Option<Instant>, pub last_allowance: Option<u64>, trimmed: Option<Instant> }
+pub struct Governor { pub floor: u64, pub reserve: u64, pub max: u64, reserve_snap: bool, every: Duration, last: Option<Instant>, pub last_allowance: Option<u64>, trimmed: Option<Instant> }
 
 impl Governor {
     /// `max` = the pool's asked budget; `snap_max` = one prefix state of the longest context.
-    pub fn new(max: u64, snap_max: u64) -> Governor {
-        Governor { floor: floor(), reserve: RESERVE + snap_max, max, every: Duration::from_millis(250), last: None, last_allowance: None, trimmed: None }
+    pub fn new(max: u64, snap_max: u64, reserve_snap: bool) -> Governor {
+        let reserve = if reserve_snap { RESERVE + snap_max } else { RESERVE };
+        Governor { floor: floor(), reserve, max, reserve_snap, every: Duration::from_millis(250), last: None, last_allowance: None, trimmed: None }
     }
+
+    pub fn limits_pool(&self) -> bool { self.floor > 0 || !self.reserve_snap }
 
     /// Reclaim allocator slack before committing to a cut. A tail that does not fit the last sample may
     /// request a fresh reading at the end of prefill. Both paths apply the same floor, reserve and cap.
@@ -318,19 +321,14 @@ impl Governor {
         if tail_bytes.is_none() && self.last.is_some_and(|t| t.elapsed() < self.every) { return None; }
         self.last = Some(Instant::now());
         let mut a = read()?;
-        let mut al = if self.floor == 0 { self.max } else { pool_allowance(pool_bytes, a, self.floor, self.reserve, self.max) };
+        let mut al = if self.limits_pool() { pool_allowance(pool_bytes, a, self.floor, self.reserve, self.max) } else { self.max };
         let need = pool_bytes.max(tail_bytes.unwrap_or(0)).min(self.max);
         if let Some(reclaim) = reclaim {
-            if al < need && self.trim_due(true, None) {
-                reclaim();
-                PREFIX_RECLAIM.fetch_add(1, Relaxed);
-                let mut gain = 0;
-                if let Some(after) = read() {
-                    gain = after.saturating_sub(a);
+            if al < need {
+                if let Some(after) = self.reclaim_and_read(a, read, reclaim) {
                     a = after;
                     al = pool_allowance(pool_bytes, a, self.floor, self.reserve, self.max);
                 }
-                PREFIX_RECLAIM_GAIN.store(gain, Relaxed);
             }
         }
         AVAIL.store(a, Relaxed);
@@ -338,6 +336,30 @@ impl Governor {
         ALLOWANCE.store(al, Relaxed);
         self.last_allowance = Some(al);
         Some(al)
+    }
+
+    /// The opt-in's copy limit. Charge both host token histories, VL types and margin for
+    /// allocator granularity and bookkeeping in addition to the snapshot's device bytes.
+    pub(crate) fn snapshot_budget(&mut self, pool_bytes: u64, pos: usize, bytes: u64,
+                                 mut read: impl FnMut() -> Option<u64>, reclaim: impl FnOnce()) -> Option<u64> {
+        if self.reserve_snap { return None; }
+        let Some(free) = read() else { return Some(0); };
+        let overhead = pos as u64 * 9 + 32 * MIB;
+        let reserve = self.reserve + overhead;
+        let budget = pool_allowance(pool_bytes, free, self.floor, reserve, self.max);
+        if budget >= bytes { return Some(budget); }
+        let after = self.reclaim_and_read(free, read, reclaim);
+        Some(after.map_or(0, |a| pool_allowance(pool_bytes, a, self.floor, reserve, self.max)))
+    }
+
+    fn reclaim_and_read(&mut self, before: u64, read: impl FnOnce() -> Option<u64>,
+                        reclaim: impl FnOnce()) -> Option<u64> {
+        if !self.trim_due(true, None) { return Some(before); }
+        reclaim();
+        PREFIX_RECLAIM.fetch_add(1, Relaxed);
+        let after = read();
+        PREFIX_RECLAIM_GAIN.store(after.map_or(0, |a| a.saturating_sub(before)), Relaxed);
+        after
     }
 
     /// At most one pressure trim per second, or a trim after `idle_every` without one.
@@ -423,7 +445,7 @@ mod tests {
     fn tp2_prefix_governor_trims_before_evicting_a_long_tail() {
         let cfg = cfg();
         let tail = snap_bytes(&cfg, 969_774) + 3_932_160;
-        let mut g = Governor::new(6 * GIB, snap_bytes(&cfg, 1_048_576));
+        let mut g = Governor::new(6 * GIB, snap_bytes(&cfg, 1_048_576), true);
         g.floor = 3_500_000_000;
         let before = 6_010_000_000;
         let after = 6_080_000_000;
@@ -443,7 +465,7 @@ mod tests {
 
     #[test]
     fn dsv41_mem1_a_trim_is_due_after_evictions_or_idle_time() {
-        let mut g = Governor::new(GIB, 0);
+        let mut g = Governor::new(GIB, 0, true);
         assert!(g.trim_due(true, None));
         assert!(!g.trim_due(true, None), "at most once a second");
         assert!(!g.trim_due(false, Some(Duration::from_secs(120))));
