@@ -305,6 +305,16 @@ impl GpuModel {
     /// the hyper-connection expansion (the residual is `[hc*h, n]`; the spans are h-wide rows of
     /// the embedding, exactly what `splice_vision` overwrites on the other families).
     pub fn embed_batch_resid_vision(&self, tokens: &[u32], vision: Option<(&B, &[crate::vision_encoder::ImageSpan])>, pos_start: usize) -> B {
+        self.embed_batch_resid_vision_with_pool(tokens, vision, pos_start, None)
+    }
+
+    pub(super) fn embed_batch_resid_vision_with_pool(
+        &self,
+        tokens: &[u32],
+        vision: Option<(&B, &[crate::vision_encoder::ImageSpan])>,
+        pos_start: usize,
+        residual_pool: Option<&mut Pool>,
+    ) -> B {
         if !self.cfg.is_q4() {
             let r = self.embed_batch(tokens);
             if let Some((ve, spans)) = vision { self.splice_vision(ve, spans, &r, pos_start, tokens.len()); }
@@ -317,7 +327,11 @@ impl GpuModel {
         let tmp = self.dev.alloc_zeros::<half::bf16>(h * b).unwrap();
         self.embed_gather(d(&tmp), *toks_dev.device_ptr() as u64, h, b);
         if let Some((ve, spans)) = vision { self.splice_vision(ve, spans, &tmp, pos_start, b); }
-        let hidden = self.dev.alloc_zeros::<half::bf16>(rw * b).unwrap();
+        // hc_expand_b writes the entire residual, including when a window reuses storage.
+        let hidden = match residual_pool {
+            Some(pool) => pool.get_bf16_exact(rw * b),
+            None => self.dev.alloc_zeros::<half::bf16>(rw * b).unwrap(),
+        };
         blaunch!(self, "hc_expand_b", grid(rw * b), (256,1,1), 0,
             (d(&hidden), d(&tmp), h as i32, self.cfg.hc_count as i32, b as i32));
         self.sync_stream();   // tmp/toks_dev (non-pool) drop at return

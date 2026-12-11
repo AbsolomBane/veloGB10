@@ -86,7 +86,10 @@ impl GpuModel {
             // merged image embeddings (width == text hidden). Must run BEFORE the layer loop — and, on
             // qwen4_exp, before the hyper-connection expansion (inside embed_batch_resid_vision).
             let vision = state.vision_embeds.as_ref().map(|ve| (ve, state.vision_spans.as_slice()));
-            self.embed_batch_resid_vision(prompt, vision, pos_start)
+            let reuse_residual = q4
+                && crate::opts::is_on_value(&crate::opts::choice(crate::opt!("q4-prefill-reuse-residual")));
+            let residual_pool = reuse_residual.then_some(&mut *pool);
+            self.embed_batch_resid_vision_with_pool(prompt, vision, pos_start, residual_pool)
         } else {
             // PP-prefill: continue from the lower range's residual stream (bf16, value-exact).
             incoming.expect("prefill_batch_range: lo > 0 requires the incoming hidden")
@@ -630,14 +633,16 @@ impl GpuModel {
                         let npos = pos_start + n;
                         let budget = self.kv_mirror_budget(kv_stride);
                         // qwen4_exp QSA on a packed cache (k8v4/SealKV; qsa_enabled refuses q4/tq/k8v8): raw keys
-                        // -> the slot's indexer cache, then per-query block selection. The selected
-                        // attention below reads the bf16 dequant (mirror or scratch), never the
-                        // packed rows — the same values the tiled path would read.
+                        // -> the slot's indexer cache, then per-query block selection.
                         let qsa_sel_p: Option<(S, S)> = self.qsa_in(state, fa, li, kv_stride, 0, 0, 0).and_then(|qs| {
                             let keys_ptr = qs.keys_ptr + (slot * kv_stride * cfg.indexer_head_dim * 2) as u64;
                             self.qsa_select_prefill(pool, qs.idx, &normed, keys_ptr, kv_stride, pos_start, n, &cos, &sin)
                         });
-                        if npos <= budget && (pos_start > 0 || state.kv_mirror[li][slot].is_some()) {
+                        let direct_sealkv = qsa_sel_p.as_ref()
+                            .filter(|_| self.can_qsa_direct_sealkv(nh, nkv, hd));
+                        if let Some((sel, pos_sel)) = direct_sealkv {
+                            self.qsa_attn_prefill_sealkv_ptrs(&mut attn, &q, kc_ptr, slot, nh, nkv, hd, scale, n, d(sel), d(pos_sel), sealkv_cur_end);
+                        } else if npos <= budget && (pos_start > 0 || state.kv_mirror[li][slot].is_some()) {
                             // Mirror arm. The watermark is the whole rule: rows [0, up_to) are
                             // valid, so the range to dequant is [up_to, npos) — a fresh mirror
                             // catches up [0, npos) once (== the old full dequant), a contiguous

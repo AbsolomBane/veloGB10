@@ -522,9 +522,9 @@ impl GpuModel {
         let pm = pool.get(n_partial);
         let pl = pool.get(n_partial);
         let pa = pool.get(n_partial * hd);          // fp32: the bf16 round-trip was lossy for nothing
-        // bs_packed = stride(bits 0-18) | ns_grid(19-24) | batch(25-30) | q_pitch(31-49), a u64
+        // bs_packed = stride(bits 0-19) | ns_grid(20-25) | batch(26-31) | q_pitch(32-51), a u64
         // (the splitk family unpacks long long) — stride packed to fit the 12-arg launch cap; ranges:
-        // stride<=262144<2^19, ns_grid<=32<2^6, batch<2^6, q_pitch<2^19 (the fused qkv mtot / nh*hd).
+        // stride<2^20 (up to 1,048,575), ns_grid<=63<2^6, batch<2^6, q_pitch<2^20 (the fused qkv mtot / nh*hd).
         let bs_packed: u64 = pack_bs(stride, ns_grid, batch, q_pitch);
         // GQA ratio and escape hatch are shared by the q4 and bf16 dispatch below.
         let gqa_ratio = nh / nkv.max(1);
@@ -832,7 +832,7 @@ impl GpuModel {
                     (q_ptr, d(&fa.q_norm), d(cos), d(sin), nh as i32, hd as i32, rdim as i32, batch as i32, eps, 0i32, q_pitch as i32));
                 // k-side fused norm+rope+cache-write (F4; bf16 + q4 write variants — TQ/K8v4 are in
                 // old_pipeline above). grid (b·nkv), block 256, smem hd fp32; 12-arg packed launch:
-                // stride_nkv = nkv<<19|kv_stride, hd_rdim = hd<<16|rdim, k_off = qg_dim.
+                // stride_nkv = nkv<<20|kv_stride, hd_rdim = hd<<16|rdim, k_off = qg_dim.
                 let kvwrite = match kv_mode {
                     KVCacheMode::Q4 => "rmsnorm_rope_kvwrite_q4_b",
                     KVCacheMode::Bf16 => "rmsnorm_rope_kvwrite_b",

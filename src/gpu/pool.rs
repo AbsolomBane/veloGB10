@@ -446,11 +446,23 @@ impl Pool {
     }
 
     pub fn get_bf16(&mut self, n: usize) -> B {
-        let b = bucket_up(n);
-        if let Some(pos) = self.free_bf16.iter().position(|x| x.1 == b) {
+        let capacity = bucket_up(n);
+        let pos = self.free_bf16.iter().position(|entry| entry.1 == capacity);
+        let buf = self.get_bf16_at(pos, capacity);
+        assert!(buf.len() >= n, "pool handed out {} bf16 for a request of {n}", buf.len());
+        buf
+    }
+
+    /// Check out a residual with the exact logical length consumed by prefill callers.
+    pub(super) fn get_bf16_exact(&mut self, n: usize) -> B {
+        let pos = self.free_bf16.iter().position(|entry| entry.0.len() == n);
+        self.get_bf16_at(pos, n)
+    }
+
+    fn get_bf16_at(&mut self, pos: Option<usize>, capacity: usize) -> B {
+        if let Some(pos) = pos {
             let (buf, _) = self.free_bf16.swap_remove(pos);
             self.cached_bytes -= buf.len() * 2;
-            assert!(buf.len() >= n, "pool handed out {} bf16 for a request of {n}", buf.len());
             return buf;
         }
         // E13 tripwire: a MISS here during graph capture is a capture-illegal NULL-stream alloc —
@@ -458,9 +470,9 @@ impl Pool {
         // (TRIPWIRE_SPEC §3.3): a `debug_assert!` here was dead code in every deployed binary.
         if self.capturing.get() {
             tripwire_fire("pool bf16 alloc during CUDA-graph capture",
-                &format!("bucket={b} elems — the eager warmup did not cover this bucket"));
+                &format!("capacity={capacity} elems — the eager warmup did not cover this size"));
         }
-        let mut buf = self.alloc_bf16(b);
+        let mut buf = self.alloc_bf16(capacity);
         self.dev.memset_zeros(&mut buf).unwrap();
         self.dev.synchronize().unwrap();
         buf
@@ -494,6 +506,11 @@ impl Pool {
 
     /// Bytes currently idle in the pool.
     pub fn cached_bytes(&self) -> usize { self.cached_bytes }
+
+    /// Idle BF16 capacity with the same exact length as a full prefill residual.
+    pub(crate) fn cached_bf16_bytes_with_len(&self, len: usize) -> usize {
+        self.free_bf16.iter().filter(|(buf, _)| buf.len() == len).count() * len * 2
+    }
 
     /// Evict idle buffers down to the cap. Call ONLY where it is safe to free device memory — this
     /// SYNCHRONIZES first, because a cached buffer may still be the target of kernels that were launched

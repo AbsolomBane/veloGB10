@@ -616,6 +616,347 @@ qsa_topk_b(int* sel, int* pos_sel, const float* scores, const int* pos, const un
     if (tid == 0) pos_sel[b] = nsel + tail - 1;
 }
 
+// 5b. Milestone 4 (Item #7): AttnEx Fused Streaming SMEM Top-K + ADIndex Query-Group Page-Bank Sharing.
+// Eliminates BOTH the 64 MB `gbuf` (`heads*256*nblk*4`) and 16 MB `scores` (`256*nblk*4`) DRAM
+// round-trips during long-context QSA prefill! Each 256-thread CTA owns a contiguous group of
+// `group_sz` (`1..=16`) queries, scores pooled block keys in 512-block streaming tiles using
+// peak-preserving `max_{qq}` across the group (preserves 1-token needles without dilution!),
+// compacts running Top-K (`K <= 512`) strictly in SMEM via 4-pass MSB radix select, bitonic-sorts
+// the winning block IDs ascending in SMEM, and emits exact causal selection lists per query.
+// When `group_sz == 1`, output is 100% bit-identical to `qsa_score_prefill_b + qsa_topk_b` with 0 DRAM scratch!
+// Static SMEM: ~30.0 KiB (< 48 KiB default cap, 0 dynamic opt-in, 0 .local spills).
+// Uses BF16 Tensor Core `mma.sync.aligned.m16n8k16` for `hd == 128 && group_sz > 1` (each warp scores
+// 16 queries x 8 blocks x 4 heads in 32 MMAs + 6 shuffles with 4x block-key reuse in registers!).
+#define QSA_AD_G_MAX 16
+#define QSA_AD_TILE  512
+#define QSA_AD_STRIDE 136
+extern "C" __global__ void __launch_bounds__(256)
+qsa_adindex_fused_topk_b(
+    int* __restrict__ sel,
+    int* __restrict__ pos_sel,
+    const __nv_bfloat16* __restrict__ qk,
+    const __nv_bfloat16* __restrict__ blocks,
+    const QsaParams* __restrict__ p,
+    int pos_start,
+    int n,
+    int nblk,
+    int qk_dim,
+    int group_sz)
+{
+    __shared__ __align__(8) __nv_bfloat16 sq[4 * QSA_AD_G_MAX * QSA_AD_STRIDE]; // aligned for uint2 loads
+    __shared__ unsigned s_sc[QSA_AD_TILE * 2];                      // 4 KiB
+    __shared__ int      s_id[QSA_AD_TILE * 2];                      // 4 KiB
+    __shared__ unsigned s_sc_tmp[QSA_AD_TILE];                      // 2 KiB
+    __shared__ int      s_id_tmp[QSA_AD_TILE];                      // 2 KiB
+    __shared__ int      hist[256];                                  // 1 KiB
+    __shared__ int      s_wa[8], s_wc[8];
+    __shared__ int      s_bin, s_kp, s_kept;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int g = blockIdx.x;
+    const int gsz = (group_sz < 1) ? 1 : ((group_sz > QSA_AD_G_MAX) ? QSA_AD_G_MAX : group_sz);
+    const int t0 = g * gsz;
+    if (t0 >= n) return;
+    const int t1 = (t0 + gsz < n) ? (t0 + gsz) : n;
+    const int gn = t1 - t0;
+
+    const int hd = p->hd;
+    const int heads = p->heads;
+    const int ratio = p->ratio;
+    const int K = p->topk;
+    const int sel_max = p->sel_max;
+    const int DPL = hd >> 5;
+    const int nb_grp = min(nblk, (pos_start + t1) / ratio);
+
+    // Fast path: every block visible to the whole group fits inside budget K.
+    if (nb_grp <= K) {
+        for (int qq = 0; qq < gn; qq++) {
+            const int t = t0 + qq;
+            const int pc = pos_start + t + 1;
+            int* srow = sel + (long long)t * sel_max;
+            for (int r = tid; r < pc; r += 256) srow[r] = r;
+            if (tid == 0) pos_sel[t] = pc - 1;
+        }
+        return;
+    }
+
+    const bool use_tc = (hd == 128 && heads <= 4 && gsz > 1);
+    const int q_elems = heads * hd;
+
+    // 1. Stage all `gn` queries' normed+roped Q heads into SMEM.
+    if (use_tc) {
+        // Head-major [heads][16][136] for bank-conflict-free m16n8k16 Tensor Core scoring.
+        const int total_tc = heads * 16 * 128;
+        for (int i = tid; i < total_tc; i += 256) {
+            const int d = i & 127;
+            const int hq = i >> 7;
+            const int qq = hq & 15;
+            const int h = hq >> 4;
+            sq[(h * 16 + qq) * QSA_AD_STRIDE + d] =
+                (qq < gn) ? qk[(long long)(t0 + qq) * qk_dim + h * 128 + d] : f2b(0.0f);
+        }
+    } else {
+        const int total_q = gn * q_elems;
+        for (int i = tid; i < total_q; i += 256) {
+            const int qq = i / q_elems;
+            const int r = i - qq * q_elems;
+            sq[i] = qk[(long long)(t0 + qq) * qk_dim + r];
+        }
+    }
+    __syncthreads();
+
+    // 2. Streaming chunked SMEM Top-K over all visible blocks [0, nb_grp) in 512-block tiles.
+    const float inv_sqrt_hd = 1.0f / sqrtf((float)hd);
+    const int g_row = lane >> 2;
+    const int tq = lane & 3;
+    const int nb_q0 = (g_row < gn) ? ((pos_start + t0 + g_row + 1) / ratio) : 0;
+    const int nb_q1 = ((g_row + 8) < gn) ? ((pos_start + t0 + g_row + 8 + 1) / ratio) : 0;
+    int count = 0;
+    unsigned t_min = 0u;
+    for (int base = 0; base < nb_grp; base += QSA_AD_TILE) {
+        const int tile_n = min(QSA_AD_TILE, nb_grp - base);
+        if (use_tc) {
+            // Tensor Core m16n8k16 path: each warp processes 8 blocks per step (64 blocks/iter across 8 warps).
+            for (int off_n = warp * 8; off_n < tile_n; off_n += 64) {
+                const int j_load = base + off_n + g_row;
+                const bool valid_k = (off_n + g_row < tile_n);
+                unsigned bk0[8], bk1[8];
+                if (valid_k) {
+                    const __nv_bfloat16* kptr = blocks + (long long)j_load * 128 + 4 * tq;
+                    #pragma unroll
+                    for (int ks = 0; ks < 8; ks++) {
+                        const uint2 v = __ldg(reinterpret_cast<const uint2*>(kptr + ks * 16));
+                        bk0[ks] = v.x;
+                        bk1[ks] = v.y;
+                    }
+                } else {
+                    #pragma unroll
+                    for (int ks = 0; ks < 8; ks++) { bk0[ks] = 0u; bk1[ks] = 0u; }
+                }
+
+                float sum_h[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                for (int h = 0; h < heads; h++) {
+                    const __nv_bfloat16* sqh = sq + h * (16 * QSA_AD_STRIDE);
+                    const __nv_bfloat16* qr0 = sqh + g_row * QSA_AD_STRIDE + 4 * tq;
+                    const __nv_bfloat16* qr1 = sqh + (g_row + 8) * QSA_AD_STRIDE + 4 * tq;
+                    float dot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    #pragma unroll
+                    for (int ks = 0; ks < 8; ks++) {
+                        const uint2 a02 = *reinterpret_cast<const uint2*>(qr0 + ks * 16);
+                        const uint2 a13 = *reinterpret_cast<const uint2*>(qr1 + ks * 16);
+                        const unsigned a[4] = { a02.x, a13.x, a02.y, a13.y };
+                        const unsigned b[2] = { bk0[ks], bk1[ks] };
+                        fa_mma_m16n8k16(dot, a, b);
+                    }
+                    sum_h[0] += fmaxf(dot[0], 0.0f);
+                    sum_h[1] += fmaxf(dot[1], 0.0f);
+                    sum_h[2] += fmaxf(dot[2], 0.0f);
+                    sum_h[3] += fmaxf(dot[3], 0.0f);
+                }
+
+                const int c0 = 2 * tq;
+                const int c1 = c0 + 1;
+                const int j0 = base + off_n + c0;
+                const int j1 = base + off_n + c1;
+                float m0 = fmaxf((j0 < nb_q0) ? sum_h[0] : 0.0f, (j0 < nb_q1) ? sum_h[2] : 0.0f);
+                float m1 = fmaxf((j1 < nb_q0) ? sum_h[1] : 0.0f, (j1 < nb_q1) ? sum_h[3] : 0.0f);
+                m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 4));
+                m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 8));
+                m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 16));
+                m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 4));
+                m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 8));
+                m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 16));
+                if (g_row == 0) {
+                    if (off_n + c0 < tile_n) {
+                        float sc = m0 * inv_sqrt_hd;
+                        if (sc == 0.0f) sc = 0.0f;
+                        s_sc[count + off_n + c0] = __float_as_uint(sc);
+                        s_id[count + off_n + c0] = j0;
+                    }
+                    if (off_n + c1 < tile_n) {
+                        float sc = m1 * inv_sqrt_hd;
+                        if (sc == 0.0f) sc = 0.0f;
+                        s_sc[count + off_n + c1] = __float_as_uint(sc);
+                        s_id[count + off_n + c1] = j1;
+                    }
+                }
+            }
+        } else {
+            for (int off = warp; off < tile_n; off += 8) {
+                const int j = base + off;
+                const __nv_bfloat16* krow = blocks + (long long)j * hd + lane * DPL;
+                float kv0 = (0 < DPL) ? b2f(krow[0]) : 0.0f;
+                float kv1 = (1 < DPL) ? b2f(krow[1]) : 0.0f;
+                float kv2 = (2 < DPL) ? b2f(krow[2]) : 0.0f;
+                float kv3 = (3 < DPL) ? b2f(krow[3]) : 0.0f;
+
+                float best_s = 0.0f;
+                for (int qq = 0; qq < gn; qq++) {
+                    if (j >= (pos_start + t0 + qq + 1) / ratio) continue;
+                    float sqq = 0.0f;
+                    const __nv_bfloat16* qbase = sq + qq * q_elems + lane * DPL;
+                    for (int h = 0; h < heads; h++) {
+                        const __nv_bfloat16* qr = qbase + h * hd;
+                        float dot = 0.0f;
+                        if (0 < DPL) dot += kv0 * b2f(qr[0]);
+                        if (1 < DPL) dot += kv1 * b2f(qr[1]);
+                        if (2 < DPL) dot += kv2 * b2f(qr[2]);
+                        if (3 < DPL) dot += kv3 * b2f(qr[3]);
+                        #pragma unroll
+                        for (int sh = 16; sh > 0; sh >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, sh);
+                        sqq += fmaxf(dot, 0.0f);
+                    }
+                    if (lane == 0 && sqq > best_s) best_s = sqq;
+                }
+                if (lane == 0) {
+                    float sc = best_s * inv_sqrt_hd;
+                    if (sc == 0.0f) sc = 0.0f;
+                    s_sc[count + off] = __float_as_uint(sc);
+                    s_id[count + off] = j;
+                }
+            }
+        }
+        __syncthreads();
+
+        const int total = count + tile_n;
+        if (total <= K) {
+            count = total;
+        } else {
+            // Phase Q2 T_min fast-skip: because block IDs arrive in strictly ascending order,
+            // under lowest-id tie-breaking a new block in [count..total) can ONLY displace an
+            // existing top-K entry if its score is STRICTLY greater than the running K-th score
+            // `t_min`. When no new block beats `t_min`, skip the 4-pass radix select bit-identically!
+            bool any_gt = false;
+            if (count == K && t_min > 0u) {
+                for (int i = tid; i < tile_n; i += 256) {
+                    if (s_sc[K + i] > t_min) any_gt = true;
+                }
+            } else {
+                any_gt = true;
+            }
+            if (!__syncthreads_or(any_gt)) {
+                continue;
+            }
+            // In-SMEM 4-pass MSB radix select over `s_sc[0..total)` — zero DRAM traffic!
+            unsigned prefix = 0u, mask = 0u;
+            int kp = K;
+            for (int pass = 3; pass >= 0; pass--) {
+                const int shift = pass * 8;
+                hist[tid] = 0;
+                __syncthreads();
+                for (int i = tid; i < total; i += 256) {
+                    const unsigned key = s_sc[i];
+                    if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & 255u], 1);
+                }
+                __syncthreads();
+                if (tid == 0) {
+                    int cum = 0, bin = 0, rem = kp;
+                    for (int b = 255; b >= 0; b--) {
+                        const int c = hist[b];
+                        if (cum + c >= kp) { bin = b; rem = kp - cum; break; }
+                        cum += c;
+                    }
+                    s_bin = bin;
+                    s_kp = rem;
+                }
+                __syncthreads();
+                prefix |= ((unsigned)s_bin) << shift;
+                mask |= 0xFFu << shift;
+                kp = s_kp;
+                __syncthreads();
+            }
+            const unsigned T = prefix;
+
+            // Compact exact top-K into ping-pong SMEM buffers (preserving lowest-id tie-break).
+            int run_sel = 0, run_eq = 0;
+            for (int cbase = 0; cbase < total; cbase += 256) {
+                const int idx = cbase + tid;
+                const bool valid = idx < total;
+                const unsigned key = valid ? s_sc[idx] : 0u;
+                const bool gt = valid && key > T;
+                const bool eq = valid && key == T;
+                int p_eq, p_d0, t_eq, t_d0;
+                qsa_exscan2(eq ? 1 : 0, 0, p_eq, p_d0, t_eq, t_d0, s_wa, s_wc);
+                const bool selected = gt || (eq && (run_eq + p_eq) < kp);
+                int p_s, p_d1, t_s, t_d1;
+                qsa_exscan2(selected ? 1 : 0, 0, p_s, p_d1, t_s, t_d1, s_wa, s_wc);
+                if (selected) {
+                    const int dst = run_sel + p_s;
+                    if (dst < K) {
+                        s_sc_tmp[dst] = key;
+                        s_id_tmp[dst] = s_id[idx];
+                    }
+                }
+                run_sel += t_s;
+                run_eq += t_eq;
+            }
+            // Compaction can write another warp's output indices.
+            __syncthreads();
+            for (int i = tid; i < K; i += 256) {
+                s_sc[i] = s_sc_tmp[i];
+                s_id[i] = s_id_tmp[i];
+            }
+            count = K;
+            t_min = T;
+            __syncthreads();
+        }
+    }
+
+    // 3. Bitonic sort the `count` (<= 512) winning block IDs ascending in SMEM (~0.8 us).
+    for (int i = tid; i < QSA_AD_TILE; i += 256) {
+        if (i >= count) s_id[i] = 0x7FFFFFFF;
+    }
+    __syncthreads();
+    for (int k = 2; k <= QSA_AD_TILE; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = tid; i < QSA_AD_TILE; i += 256) {
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    const int a = s_id[i], b = s_id[ixj];
+                    const bool asc = ((i & k) == 0);
+                    if ((asc && a > b) || (!asc && a < b)) {
+                        s_id[i] = b;
+                        s_id[ixj] = a;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // 4. Emit exact causal selection lists for EVERY query in the group [t0, t1).
+    for (int qq = 0; qq < gn; qq++) {
+        const int t = t0 + qq;
+        const int pc = pos_start + t + 1;
+        const int nb_t = pc / ratio;
+        const int tail_t = pc - nb_t * ratio;
+        if (tid == 0) {
+            int lo = 0, hi = count;
+            while (lo < hi) {
+                const int mid = (lo + hi) >> 1;
+                if (s_id[mid] < nb_t) lo = mid + 1;
+                else hi = mid;
+            }
+            s_kept = lo;
+        }
+        __syncthreads();
+        const int kept = s_kept;
+        int* srow = sel + (long long)t * sel_max;
+        const int total_blk_toks = kept * ratio;
+        for (int idx = tid; idx < total_blk_toks; idx += 256) {
+            const int r = idx / ratio;
+            const int rem = idx - r * ratio;
+            srow[idx] = s_id[r] * ratio + rem;
+        }
+        for (int i = tid; i < tail_t; i += 256) {
+            srow[total_blk_toks + i] = nb_t * ratio + i;
+        }
+        if (tid == 0) pos_sel[t] = total_blk_toks + tail_t - 1;
+        __syncthreads();
+    }
+}
+
 // 6. gqa_attn_sel_splitk — gqa_attn_splitk with the key set replaced by the column's selection list:
 //    pc = pos_sel[b]+1 keys, rank r → cache column sel[b*sel_max + r]. Split structure, warp stride,
 //    reduction order and merge are the dense kernel's, verbatim: an identity list is bit-identical to
@@ -630,10 +971,10 @@ extern "C" __global__ void gqa_attn_sel_splitk(
     const int nkv = nh_packed & 0x3FF;
     const float scale = 1.0f / sqrtf((float)hd);
     const int gqa_ratio = nh / nkv;
-    const int stride  = (int)(bs_packed & 0x7FFFF);
-    const int ns_grid = (int)((bs_packed >> 19) & 0x3F);
-    const int B       = (int)((bs_packed >> 25) & 0x3F);
-    const long long q_pitch = (bs_packed >> 31) & 0x7FFFF;
+    const int stride  = (int)(bs_packed & 0xFFFFF);
+    const int ns_grid = (int)((bs_packed >> 20) & 0x3F);
+    const int B       = (int)((bs_packed >> 26) & 0x3F);
+    const long long q_pitch = (bs_packed >> 32) & 0xFFFFF;
 
     const int blk = blockIdx.x;
     const int qh = blk / (ns_grid * B);
@@ -733,10 +1074,10 @@ extern "C" __global__ void gqa_attn_sel_splitk_k8v4(
     const int nkv = nh_packed & 0x3FF;
     const float scale = 1.0f / sqrtf((float)hd);
     const int gqa_ratio = nh / nkv;
-    const int stride  = (int)(bs_packed & 0x7FFFF);
-    const int ns_grid = (int)((bs_packed >> 19) & 0x3F);
-    const int B       = (int)((bs_packed >> 25) & 0x3F);
-    const long long q_pitch = (bs_packed >> 31) & 0x7FFFF;
+    const int stride  = (int)(bs_packed & 0xFFFFF);
+    const int ns_grid = (int)((bs_packed >> 20) & 0x3F);
+    const int B       = (int)((bs_packed >> 26) & 0x3F);
+    const long long q_pitch = (bs_packed >> 32) & 0xFFFFF;
 
     const int blk = blockIdx.x;
     const int qh = blk / (ns_grid * B);

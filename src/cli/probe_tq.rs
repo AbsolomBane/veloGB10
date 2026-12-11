@@ -1,6 +1,7 @@
 //! The `run_probe_tq` probe (one long mode, kept whole). Called from the mode dispatch in `fn main`.
 
 use super::*;
+use gb10_inference::gpu::pack_bs;
 
 /// `--probe-tq [goldens-dir]` — TurboQuant KV engine kernels vs the E4 reference goldens
 /// (/tmp/tq_ref2/goldens; REPORT.md + tq.py + golden.py). No model load: a bare CUDA device +
@@ -289,7 +290,7 @@ pub(crate) fn run_probe_tq(args: &[String]) {
     let slots32 = vec![0i32; N_TOK];
     let pos32_dev = dev.htod_sync_copy(&pos32).unwrap();
     let slots32_dev = dev.htod_sync_copy(&slots32).unwrap();
-    let bs_packed = (32u64 << 25) | (1u64 << 19) | (NROWS as u64);   // batch 32, ns_grid 1, stride 10240 (q_pitch 0)
+    let bs_packed = pack_bs(NROWS, 1, N_TOK, 0);
     let nh_packed = (1i32 << 20) | ((D as i32) << 10) | 1i32;        // nh 1, hd 128, nkv 1
     let scores_dev = dev.alloc_zeros::<f32>(N_TOK * N_TOK).unwrap();
     let pm = dev.alloc_zeros::<f32>(N_TOK).unwrap();
@@ -432,7 +433,7 @@ pub(crate) fn run_probe_tq(args: &[String]) {
     let slots16 = vec![0i32; 16];
     let pos16_dev = dev.htod_sync_copy(&pos16).unwrap();
     let slots16_dev = dev.htod_sync_copy(&slots16).unwrap();
-    let bs16 = (16i32 << 25) | (1i32 << 19) | (NROWS as i32);
+    let bs16 = pack_bs(NROWS, 1, N_TOK / 2, 0);
     let nh2 = (2i32 << 20) | ((D as i32) << 10) | 1i32;
     let pm2 = dev.alloc_zeros::<f32>(16 * 2).unwrap();
     let pl2 = dev.alloc_zeros::<f32>(16 * 2).unwrap();

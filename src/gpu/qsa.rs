@@ -18,6 +18,21 @@ pub struct QsaIn<'a> {
     pub cps_ptr: u64,
 }
 
+fn direct_sealkv_geometry(nh: usize, nkv: usize, hd: usize) -> bool {
+    hd == 256 && nkv > 0 && nh % nkv == 0 && (1..=16).contains(&(nh / nkv))
+}
+
+fn adindex_min_blocks(mode: &str, heads: usize, hd: usize, topk: usize) -> Option<usize> {
+    if !(1..=4).contains(&heads) || !matches!(hd, 32 | 64 | 96 | 128) || !(1..=512).contains(&topk) {
+        return None;
+    }
+    match mode {
+        "auto" => Some(2049),
+        "on" => Some(topk + 1),
+        _ => None,
+    }
+}
+
 impl GpuModel {
     /// Visible-token count up to which the indexer selects EVERY block (dense attention is exact):
     /// indexer_budget + compress_ratio - 1. Also the row pitch of the selection lists.
@@ -36,6 +51,37 @@ impl GpuModel {
         assert!(!(self.kv_quant || self.kv_tq || self.kv_k8v8),
                 "qwen4_exp QSA sparse attention reads a bf16, k8v4, or sealkv KV cache: use --kv-cache bf16|k8v4|sealkv|sealkv-k4v2|sealkv-k2v2 (or --max-seq-len <= {})", self.qsa_limit());
         true
+    }
+
+    pub(super) fn can_qsa_direct_sealkv(&self, nh: usize, nkv: usize, hd: usize) -> bool {
+        self.kv_sealkv
+            && crate::opts::on(crate::opt!("qsa-sealkv-direct"))
+            && direct_sealkv_geometry(nh, nkv, hd)
+            && crate::opts::var(crate::opt!("qsa-scalar")).is_err()
+            && crate::opts::var(crate::opt!("qsa-sel-v1")).is_err()
+    }
+
+    fn qsa_adindex_min_blocks(&self) -> Option<usize> {
+        if crate::opts::var(crate::opt!("qsa-dump")).is_ok() || crate::opts::var(crate::opt!("qsa-scalar")).is_ok() {
+            return None;
+        }
+        let mode = crate::opts::var(crate::opt!("qsa-adindex")).ok()?;
+        let cfg = &self.cfg;
+        adindex_min_blocks(&mode, cfg.indexer_n_heads, cfg.indexer_head_dim,
+            cfg.indexer_budget / cfg.indexer_compress_ratio)
+    }
+
+    pub(crate) fn report_qsa_prefill(&self, kv_stride: usize) {
+        if !self.cfg.has_indexer() {
+            return;
+        }
+        let qsa = self.qsa_enabled(kv_stride);
+        let (nh, nkv, hd) = (self.eff_num_heads(), self.eff_num_kv_heads(), self.cfg.head_dim);
+        let direct = qsa && self.can_qsa_direct_sealkv(nh, nkv, hd);
+        let adindex_at = self.qsa_adindex_min_blocks()
+            .filter(|&min| qsa && kv_stride / self.cfg.indexer_compress_ratio >= min);
+        eprintln!("[qsa-prefill] rank={} stride={kv_stride} qsa={qsa} heads={nh}/{nkv} hd={hd} sealkv_direct={direct} adindex_min_blocks={adindex_at:?}",
+            self.tp_rank);
     }
 
     /// Elements of the MTP head's K buffer: its KV heads, plus (QSA live) the head's raw-key cache
@@ -179,6 +225,19 @@ impl GpuModel {
             blaunch!(self, "qsa_block_keys_b", (nblk.div_ceil(8) as u32,1,1), (256,1,1), 0,
                 (d(&blocks), keys_ptr, d(&idx.params), nblk as i32, -1i32));
             if timing { self.sync_stream(); eprintln!("[qsa-time] prefill n={n} pos_start={pos_start}: qk+keys+blocks {:.2} ms", t0.elapsed().as_secs_f32()*1e3); }
+            if self.qsa_adindex_min_blocks().is_some_and(|min| nblk >= min) {
+                let gsz: usize = 16;
+                let n_groups = n.div_ceil(gsz);
+                blaunch!(self, "qsa_adindex_fused_topk_b", (n_groups as u32, 1, 1), (256, 1, 1), 0,
+                    (d(&sel), d(&pos_sel), d(&qk), d(&blocks), d(&idx.params),
+                     pos_start as i32, n as i32, nblk as i32, qk_dim as i32, gsz as i32));
+                static REPORTED_ADINDEX: std::sync::Once = std::sync::Once::new();
+                REPORTED_ADINDEX.call_once(|| eprintln!("[qsa-prefill] rank={} route=adindex-g16 pos_start={pos_start} n={n} nblk={nblk}", self.tp_rank));
+                pool.release_bf16(blocks, nblk * hdx);
+                pool.release_bf16(qk, qk_dim * n);
+                if timing { self.sync_stream(); eprintln!("[qsa-time] prefill n={n}: adindex done at {:.2} ms", t0.elapsed().as_secs_f32()*1e3); }
+                return Some((sel, pos_sel));
+            }
             // Scores: one tensor-core GEMM batched over the heads (A = the block keys, shared across
             // the batch via strideA = 0; B = head h of the roped q at offset h*hd, ld = qk_dim;
             // 1/√hd folded into alpha — relu commutes with a positive scale), then a relu-sum +
@@ -260,4 +319,20 @@ impl GpuModel {
             (d(attn), d(q), kc_ptr, vc_ptr, stride as i32, nh_packed, fbits(scale), n as i32, sel_ptr, pos_sel_ptr, self.qsa_limit() as i32));
         }
     }
+
+    /// Direct on-the-fly `SealKV` QSA Tensor-Core prefill (zero `kv_mirror`, zero `kdq`/`vdq`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qsa_attn_prefill_sealkv_ptrs(&self, attn: &mut B, q: &B, desc_ptr: u64, slot: usize,
+                                               nh: usize, nkv: usize, hd: usize, scale: f32, n: usize, sel_ptr: u64, pos_sel_ptr: u64, seal_end: usize) {
+        let nh_packed = pack_nh(nh, hd, nkv);
+        let kname = if self.kv_sealkv_k2v2 { "gqa_attn_sel_prefill_tc_sealkv_k2v2" } else { "gqa_attn_sel_prefill_tc_sealkv_k4v2" };
+        blaunch!(self, kname, ((n * nkv) as u32, 1, 1), (128, 1, 1), 0,
+            (d(attn), d(q), desc_ptr, slot as i32, nh_packed, fbits(scale), n as i32, sel_ptr, pos_sel_ptr, self.qsa_limit() as i32, seal_end as i32));
+        static REPORTED_DIRECT: std::sync::Once = std::sync::Once::new();
+        REPORTED_DIRECT.call_once(|| eprintln!("[qsa-prefill] rank={} route=sealkv-direct kernel={kname} n={n} seal_end={seal_end}", self.tp_rank));
+    }
 }
+
+#[cfg(test)]
+#[path = "qsa_prefill_tests.rs"]
+mod qsa_prefill_tests;

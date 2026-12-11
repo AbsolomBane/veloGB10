@@ -664,7 +664,9 @@ without them (this line prints once per boot)"));
 
         // Bound the pool. Safe here: `trim` synchronizes before freeing, and this runs before any GPU
         // work for this request. Without it the pool grows forever — see Pool::trim.
+        self.trace_q4_prefill_mem("admit_before_trim", Some(phys), reuse);
         self.pool.trim();
+        self.trace_q4_prefill_mem("admit_after_trim", Some(phys), reuse);
 
         // On a cache MISS, wipe the slot. On a HIT we must NOT: the GDN recurrent state and the conv1d
         // tail are exactly what we are reusing, and they only exist at the point the last request left
@@ -1033,6 +1035,9 @@ without them (this line prints once per boot)"));
                           w1, j, self.gpu.pf_hash(&self.state, phys, None),
                           self.gpu.pf_hash(&self.state, self.ring_ckpt_slot + phys * RING_CKPT_K + j, None));
             }
+        }
+        if w1 == plen || w0 / 131_072 != w1 / 131_072 {
+            self.trace_q4_prefill_mem("prefill", Some(phys), w1);
         }
         crate::metrics::sched_touch(); // H3: prefill chunk COMPLETE (long prefill stays live)
         c.w0 = w1;

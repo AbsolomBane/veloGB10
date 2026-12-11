@@ -361,6 +361,60 @@
         assert_eq!(at, base + total);
     }
 
+    /// KVPOOL: `kv_heads_uniform` must be the DERIVED statement "every rank's pool-backed position planes are
+    /// the same size", not a restatement of `kv_span`. The pool backs six planes; five are sized from GLOBAL
+    /// config fields (trunk raw/pooled indexer keys, and the replicated draft head's K/V + its two indexer
+    /// planes) and only the trunk K/V plane is sized from this rank's config. So derive the per-rank trunk KV
+    /// head count through `trunk_cfg_rank` — the very function the loader builds its planes from — over every
+    /// (nkv, world) the split accepts, and require this function to agree; and pin the other half of the
+    /// argument by asserting the split leaves the indexer fields alone.
+    #[test]
+    fn kv_heads_uniform_is_derived_from_the_trunk_split() {
+        let mut checked = 0usize;
+        for nkv in 1..=8usize {
+            for w in 1..=8usize {
+                let mut c = cfg();
+                c.num_kv_heads = nkv;
+                if w == 1 {
+                    // one rank: nothing to agree with, whatever the split would say about an unusable config
+                    assert!(kv_heads_uniform(nkv, w));
+                    continue;
+                }
+                if c.num_heads % w != 0 { continue; } // trunk_cfg_rank refuses these; kv_span is never reached
+                let ranked: Option<Vec<crate::qwen::Config>> = (0..w).map(|r| trunk_cfg_rank(&c, r, w).ok()).collect();
+                let Some(ranks) = ranked else {
+                    assert!(!kv_heads_uniform(nkv, w), "nkv {nkv} w {w}: a split trunk_cfg_rank refuses is not uniform");
+                    continue;
+                };
+                checked += 1;
+                let (h, hd) = (ranks[0].num_kv_heads, ranks[0].head_dim);
+                let derived = ranks.iter().all(|t| t.num_kv_heads == h && t.head_dim == hd);
+                assert_eq!(kv_heads_uniform(nkv, w), derived,
+                           "nkv {nkv} w {w}: the uniform test must equal the trunk split's own answer ({:?})",
+                           ranks.iter().map(|t| t.num_kv_heads).collect::<Vec<_>>());
+                for t in &ranks {
+                    assert_eq!((t.indexer_head_dim, t.indexer_compress_ratio),
+                               (c.indexer_head_dim, c.indexer_compress_ratio),
+                               "the five non-trunk planes are sized from the GLOBAL cfg: the split must not touch them");
+                }
+            }
+        }
+        assert!(checked >= 12, "the table must actually exercise the split ({checked} pairs)");
+        // World 1 is VACUOUS TRUTH, not a fudge for a failing case: with one rank there is no second plane set to
+        // compare, and no pool decision is taken from it — the builder guards on `tp_world > 1`, the load only sees
+        // a TP attach (world >= 2), and `kv_vmm::resolve_mode` ignores the flag off TP (its own test pins that).
+        // The config that exposed it (5 KV heads with 24 query heads) cannot boot at any world above 1 either, so
+        // the early return never turns an unbootable config into a "uniform" one on a real cluster.
+        assert!(kv_heads_uniform(5, 1), "one rank: nothing to disagree with");
+        assert!(!kv_heads_uniform(5, 2) && !kv_heads_uniform(5, 3),
+                "the same config splits neither way above world 1 (and trunk_cfg_rank refuses it)");
+        // the shapes this box serves: 2 KV heads at TP=2 -> one each (uniform); 16 GDN key heads at TP=3 is
+        // uneven, but GDN state is not a max_pos plane, so it must not make the pool non-uniform.
+        assert!(kv_heads_uniform(2, 2));
+        assert!(kv_heads_uniform(8, 8), "replication in equal groups (one head per rank) is uniform too");
+        assert!(!kv_heads_uniform(4, 3), "4 KV heads and world 3 divide neither way: kv_span refuses the boot");
+    }
+
     #[test]
     fn embedded_numbers_match_the_real_pack_when_present() {
         let c = cfg();

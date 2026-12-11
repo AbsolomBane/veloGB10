@@ -54,10 +54,26 @@
     }
 
     #[test]
-    fn victims_are_never_credited_while_tp_eviction_is_off() {
-        // the pages exist on paper, but under TP no eviction runs today: crediting them would ship a fatal
-        assert!(!TP_EVICTS, "turn the gate's crediting on in the same change that lets vmm_evict_idle run under TP");
+    fn victims_are_credited_under_tp_because_the_eviction_runs_on_every_rank() {
+        // With uniform KV-head shards every rank's page table is identical, so an eviction the head schedules frees
+        // the same pages on the node at the same program point: the head may ship an admit the eviction makes room for.
+        assert!(TP_EVICTS, "vmm_evict_idle runs under TP; the gate must credit what it frees");
+        assert_eq!(gate_decide(20, 5, 0, &[100], TP_EVICTS, true), GateDecision::Ship { pages: 20 });
+        assert_eq!(gate_decide(120, 5, 0, &[100], TP_EVICTS, true), GateDecision::Hold, "not enough: hold, do not ship");
+        // a gate that is NOT allowed to evict (a diagnostic/no-eviction path) still never credits them
         assert_eq!(gate_decide(20, 5, 0, &[100], false, true), GateDecision::Hold);
+    }
+
+    /// TP: the eviction itself must no longer refuse a TP rank — that refusal was the whole reason the gate could
+    /// not credit victims.
+    #[test]
+    fn the_idle_lane_eviction_no_longer_refuses_tp() {
+        let pre = include_str!("prefill.rs");
+        assert!(!pre.contains("!self.model.vmm_lazy() || self.tp.is_some()"),
+                "vmm_evict_idle still bails out on a TP rank; the gate's credit, spill_agree and the lane-set agree all assume it runs");
+        let kv = include_str!("../kv_vmm.rs");
+        assert!(kv.contains("pub fn resolve_mode("), "the TP rule lives in one pure function");
+        assert!(kv.contains("Mode::Lazy if !tp || uniform_shards"), "a lazy pool needs identical page tables under TP");
     }
 
     #[test]
