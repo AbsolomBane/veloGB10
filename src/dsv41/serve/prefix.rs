@@ -76,20 +76,24 @@ pub const TAIL_BACK: usize = 6;
 /// of `16..128` tokens while keeping `BLOCK` = 128 for all non-tail states).
 pub const TAIL_MIN_POS: usize = 16;
 
-/// Leg CE3 / PFX2 / VIS1: where a `tail` state (a full prompt-end state that carries its last rows' taps) resumes `prompt`, if it can:
-/// the prompt is at least as long as the state (so the taps the resumed prefill needs below the resume point are the state's own),
-/// shares at least `pos - TAIL_BACK` of its tokens, does not split an image span, and matches all image spans covering `0..at`.
-fn tail_resume(e: &Entry, prompt: &[u32], spans: &[ImageSpanKey]) -> Option<usize> {
-    let pos = e.snap.pos;
-    if !e.snap.tail || pos < TAIL_MIN_POS || prompt.len() < pos { return None; }
-    let shared = e.tokens.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+/// Leg CE3 / PFX2 / VIS1: where a `tail` state at `pos` resumes `prompt`, if it can: the prompt is at least as long as
+/// the state (so the taps the resumed prefill needs below the resume point are the state's own), shares at least
+/// `pos - TAIL_BACK` of its tokens, does not split an image span, and matches all image spans covering `0..at`.
+pub(crate) fn tail_resume_parts(pos: usize, tail: bool, tokens: &[u32], e_spans: &[ImageSpanKey],
+                                prompt: &[u32], spans: &[ImageSpanKey]) -> Option<usize> {
+    if !tail || pos < TAIL_MIN_POS || prompt.len() < pos { return None; }
+    let shared = tokens.iter().zip(prompt).take_while(|(a, b)| a == b).count();
     let at = shared.min(pos).min(prompt.len() - 1);
     (at + TAIL_BACK >= pos
         && at >= TAIL_MIN_POS.saturating_sub(TAIL_BACK)
-        && !inside_image_span(&e.image_spans, at)
+        && !inside_image_span(e_spans, at)
         && !inside_image_span(spans, at)
-        && spans_covering(&e.image_spans, at) == spans_covering(spans, at))
+        && spans_covering(e_spans, at) == spans_covering(spans, at))
         .then_some(at)
+}
+
+fn tail_resume(e: &Entry, prompt: &[u32], spans: &[ImageSpanKey]) -> Option<usize> {
+    tail_resume_parts(e.snap.pos, e.snap.tail, &e.tokens, &e.image_spans, prompt, spans)
 }
 
 /// Leg CE3: the cold-prompt snapshot plan of a forward whose mid-prompt states are encoder-only (`Forward::encoder_cone`): only
@@ -139,6 +143,10 @@ pub struct PrefixPool {
     tail_bytes: u64,
     clock: u64,
     next_id: u64,
+    /// leg SPILL1: the NVMe tier (`--dsv41-kv-spill-dir`); None = the flags are absent and the pool behaves as 540d75b
+    spill: Option<super::spill::SpillTier>,
+    /// leg SPILL1: entries evicted while the spill tier is on, waiting for the engine to write them out
+    spilled: Vec<Entry>,
     pub hits: u64,
     pub misses: u64,
     pub reused_tokens: u64,
@@ -149,9 +157,34 @@ pub struct PrefixPool {
     pub refused: u64,
 }
 
+/// Leg SPILL1: which tier a hit came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hit {
+    Ram { id: u64, pos: usize },
+    Disk { key: u64, pos: usize },
+}
+
+impl Hit {
+    pub fn pos(&self) -> usize { match *self { Hit::Ram { pos, .. } | Hit::Disk { pos, .. } => pos } }
+}
+
+/// Leg SPILL1: an evicted state the engine must write to disk. `snap` keeps the device buffer alive until the
+/// spill completes (its handle queues a `Free` when dropped, which is a no-op after a spill).
+pub struct SpilledState {
+    pub tokens: Vec<u32>,
+    pub spans: Vec<ImageSpanKey>,
+    pub rule: u8,
+    pub pos: usize,
+    pub min_suffix: usize,
+    pub tail: bool,
+    pub bytes: u64,
+    pub snap: Snapshot,
+}
+
 impl PrefixPool {
     pub fn new(budget_bytes: u64, keep: usize) -> Self {
         PrefixPool { budget: budget_bytes, keep: keep.max(MIN_KEEP), entries: Vec::new(), bytes: 0, tail_bytes: 0, clock: 0, next_id: 1,
+                     spill: None, spilled: Vec::new(),
                      hits: 0, misses: 0, reused_tokens: 0, evictions: 0, tail_evictions: 0, inserts: 0, refused: 0 }
     }
     pub fn bytes(&self) -> u64 { self.bytes }
@@ -159,6 +192,30 @@ impl PrefixPool {
     pub fn len(&self) -> usize { self.entries.len() }
     pub fn budget(&self) -> u64 { self.budget }
     pub fn keep(&self) -> usize { self.keep }
+
+    /// Leg SPILL1: turn the NVMe tier on with `quota` bytes per rank.
+    pub fn enable_spill(&mut self, quota: u64) {
+        if self.spill.is_none() { self.spill = Some(super::spill::SpillTier::new(quota)); }
+    }
+    pub fn spill_enabled(&self) -> bool { self.spill.is_some() }
+    pub fn spill(&self) -> Option<&super::spill::SpillTier> { self.spill.as_ref() }
+    /// Insert a disk state; returns the keys whose files must be deleted (LRU victims over the quota).
+    pub fn spill_insert(&mut self, e: super::spill::SpillEntry) -> Vec<u64> {
+        match self.spill.as_mut() { Some(s) => s.insert(e), None => vec![e.key] }
+    }
+    pub fn spill_remove(&mut self, key: u64) -> bool {
+        match self.spill.as_mut() { Some(s) => s.remove(key), None => false }
+    }
+    /// Take the states evicted since the last drain (the engine spills them).
+    pub fn drain_spilled(&mut self) -> Vec<SpilledState> {
+        let mut out = Vec::new();
+        for e in self.spilled.drain(..) {
+            let Entry { tokens, image_spans, snap, rule, .. } = e;
+            out.push(SpilledState { tokens, spans: image_spans, rule, pos: snap.pos, min_suffix: snap.min_suffix,
+                                    tail: snap.tail, bytes: snap.bytes, snap });
+        }
+        out
+    }
 
     /// The best state for `prompt`: (entry id, covered tokens). Counts a hit or a miss and touches the entry.
     pub fn lookup(&mut self, prompt: &[u32]) -> Option<(u64, usize)> { self.lookup_skip(prompt, &[]) }
@@ -170,8 +227,21 @@ impl PrefixPool {
         self.lookup_skip_vl(prompt, &[], skip)
     }
 
-    /// `lookup_skip` matching both token ids and image-span SHA-256 content keys (`spans`).
+    /// `lookup_skip` matching both token ids and image-span SHA-256 content keys (`spans`). RAM tier only.
     pub fn lookup_skip_vl(&mut self, prompt: &[u32], spans: &[ImageSpanKey], skip: &[u64]) -> Option<(u64, usize)> {
+        match self.scan(prompt, spans, skip, &[], false)? {
+            Hit::Ram { id, pos } => Some((id, pos)),
+            Hit::Disk { .. } => unreachable!("a scan without the disk tier cannot return a disk hit"),
+        }
+    }
+
+    /// Leg SPILL1: the best state over both tiers, skipping `skip` (RAM ids) and `skip_keys` (disk keys). Counts one
+    /// hit or one miss for the request, exactly as `lookup_skip_vl` does.
+    pub fn lookup_best(&mut self, prompt: &[u32], spans: &[ImageSpanKey], skip: &[u64], skip_keys: &[u64]) -> Option<Hit> {
+        self.scan(prompt, spans, skip, skip_keys, true)
+    }
+
+    fn scan(&mut self, prompt: &[u32], spans: &[ImageSpanKey], skip: &[u64], skip_keys: &[u64], allow_disk: bool) -> Option<Hit> {
         let cap = hit_cap(prompt.len(), self.keep);
         let rule = attn_rule();   // leg PA1: a state is resumed only under the split rule that made it
         let mut best: Option<(usize, usize)> = None; // (entry index, resume position)
@@ -192,21 +262,45 @@ impl PrefixPool {
             if best.map_or(false, |(_, b)| at <= b) { continue; }
             best = Some((i, at));
         }
-        match best {
-            Some((i, pos)) => {
+        let disk = if allow_disk {
+            self.spill.as_ref().and_then(|s| s.lookup_raw(prompt, spans, skip_keys, self.keep))
+        } else { None };
+        match (best, disk) {
+            (Some((i, rp)), Some((k, dp))) if dp > rp => {
+                self.clock += 1;
+                self.hits += 1;
+                self.reused_tokens += dp as u64;
+                if let Some(s) = self.spill.as_mut() { s.touch(k); }
+                Some(Hit::Disk { key: k, pos: dp })
+            }
+            (Some((i, rp)), _) => {
                 self.clock += 1;
                 self.entries[i].used = self.clock;
                 self.hits += 1;
-                self.reused_tokens += pos as u64;
-                Some((self.entries[i].id, pos))
+                self.reused_tokens += rp as u64;
+                Some(Hit::Ram { id: self.entries[i].id, pos: rp })
             }
-            None => { self.misses += 1; None }
+            (None, Some((k, dp))) => {
+                self.clock += 1;
+                self.hits += 1;
+                self.reused_tokens += dp as u64;
+                if let Some(s) = self.spill.as_mut() { s.touch(k); }
+                Some(Hit::Disk { key: k, pos: dp })
+            }
+            (None, None) => { self.misses += 1; None }
         }
     }
 
     /// Leg CE2: the hit `(id, pos)` that `lookup` returned could not be used (`Forward::can_resume` refused it): take it back
     /// out of the hit counters and count it as refused; the caller looks up again without it.
     pub fn refuse(&mut self, _id: u64, pos: usize) {
+        self.hits = self.hits.saturating_sub(1);
+        self.reused_tokens = self.reused_tokens.saturating_sub(pos as u64);
+        self.refused += 1;
+    }
+
+    /// Leg SPILL1: the same for a disk hit (`Forward::restore_spilled` refused it).
+    pub fn refuse_key(&mut self, _key: u64, pos: usize) {
         self.hits = self.hits.saturating_sub(1);
         self.reused_tokens = self.reused_tokens.saturating_sub(pos as u64);
         self.refused += 1;
@@ -269,6 +363,9 @@ impl PrefixPool {
         let old = self.remove_at(i);
         self.evictions += 1;
         if old.snap.tail { self.tail_evictions += 1; }
+        // Leg SPILL1: with the NVMe tier on, an evicted state is written out instead of dropped. Without it the
+        // entry is dropped here exactly as before (its handle queues the device free).
+        if self.spill.is_some() { self.spilled.push(old); }
     }
 
     /// Keep cold-prefill checkpoints within the space left by their prompt-end state. A large

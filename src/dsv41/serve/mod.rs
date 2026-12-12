@@ -28,6 +28,7 @@ pub mod http;
 pub mod metrics;
 pub mod output;
 pub mod prefix;
+pub mod spill;
 pub mod sampler;
 pub mod sink;
 #[cfg(test)]

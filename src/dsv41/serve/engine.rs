@@ -535,6 +535,7 @@ fn govern_with(fwd: &mut dyn Forward, p: &mut PrefixPool, budget: u64, uma_defic
             let target = p.bytes().saturating_sub(deficit);
             let ev = p.set_budget(target);
             if ev > 0 {
+                spill_drained(fwd, p);
                 crate::dsv41::tp::mem::pressure_evicted(ev);
                 if let Err(e) = fwd.flush_frees() { crate::reprintln!("dsv41: flush_frees after UMA pressure eviction failed: {e:#}"); }
             }
@@ -549,6 +550,7 @@ fn govern_with(fwd: &mut dyn Forward, p: &mut PrefixPool, budget: u64, uma_defic
 fn apply_governed_budget(fwd: &mut dyn Forward, pool: &mut PrefixPool, allowance: u64) {
     let ev = pool.set_budget(allowance);
     if ev > 0 {
+        spill_drained(fwd, pool);
         crate::dsv41::tp::mem::pressure_evicted(ev);
         if let Err(e) = fwd.flush_frees() { crate::reprintln!("dsv41: flush_frees after governor eviction failed: {e:#}"); }
     }
@@ -564,6 +566,51 @@ fn keep_mid_checkpoint(fwd: &dyn Forward, pool: &PrefixPool, mid: usize, prompt_
 
 /// Leg PFX4: at most this many extra evictions per refused live check (each one costs a MemProbe collective).
 const LIVE_EVICT_ROUNDS: usize = 8;
+
+/// Leg SPILL1: write the states the pool evicted since the last drain to NVMe, and delete the files of the disk
+/// entries the quota pushed out. A no-op without the tier (the pool dropped those entries itself).
+fn spill_drained(fwd: &mut dyn Forward, pool: &mut PrefixPool) {
+    if !fwd.spill_enabled() { return; }
+    for s in pool.drain_spilled() {
+        let spans: Vec<crate::dsv41::tp::spill_io::SpanKey> = s.spans.iter()
+            .map(|x| crate::dsv41::tp::spill_io::SpanKey { start: x.start as u64, end: x.end as u64, digest: x.digest }).collect();
+        let key = crate::dsv41::tp::spill_io::key_of(&s.tokens, &spans, s.rule, s.pos);
+        match fwd.spill_state(&s.snap, key) {
+            Ok(true) => {
+                let victims = pool.spill_insert(crate::dsv41::serve::spill::SpillEntry {
+                    key, tokens: s.tokens, spans: s.spans, rule: s.rule, pos: s.pos,
+                    min_suffix: s.min_suffix, tail: s.tail, bytes: s.bytes, created: 0, used: 0,
+                });
+                for k in victims { if let Err(e) = fwd.spill_delete(k) { crate::reprintln!("dsv41: spill delete {k:016x} failed: {e:#}"); } }
+            }
+            Ok(false) => {}
+            Err(e) => crate::reprintln!("dsv41: spill {key:016x} failed: {e:#}"),
+        }
+    }
+}
+
+/// Leg SPILL1: a full state the pool refused goes straight from the lane's pages to NVMe (spill on refusal).
+/// Returns true when every rank accepted the write.
+fn spill_refused(fwd: &mut dyn Forward, pool: &mut PrefixPool, li: usize, tokens: &[u32],
+                 spans: &[crate::dsv41::vision::preproc::ImageSpanKey], is_tail: bool, is_full: bool, est: u64) -> bool {
+    if !fwd.spill_enabled() || !is_full { return false; }
+    let spans_k: Vec<crate::dsv41::tp::spill_io::SpanKey> = spans.iter()
+        .map(|x| crate::dsv41::tp::spill_io::SpanKey { start: x.start as u64, end: x.end as u64, digest: x.digest }).collect();
+    let rule = super::prefix::attn_rule();
+    let key = crate::dsv41::tp::spill_io::key_of(tokens, &spans_k, rule, tokens.len());
+    match fwd.spill_lane(li, key, tokens.len(), is_tail) {
+        Ok(true) => {
+            let victims = pool.spill_insert(crate::dsv41::serve::spill::SpillEntry {
+                key, tokens: tokens.to_vec(), spans: spans.to_vec(), rule, pos: tokens.len(),
+                min_suffix: 0, tail: is_tail, bytes: est, created: 0, used: 0,
+            });
+            for k in victims { if let Err(e) = fwd.spill_delete(k) { crate::reprintln!("dsv41: spill delete {k:016x} failed: {e:#}"); } }
+            true
+        }
+        Ok(false) => false,
+        Err(e) => { crate::reprintln!("dsv41: spill on refusal at {} failed: {e:#}", tokens.len()); false }
+    }
+}
 
 /// Leg PFX2 / VIS1 / PFX4: pre-evict and flush queued device frees BEFORE `fwd.snapshot` allocates on the GPU, skipping
 /// non-tail states that would displace a `tail == true` entry and skipping duplicate snapshots already covered by
@@ -600,6 +647,7 @@ fn take_snapshot(
     if live_budget.is_some_and(|budget| est == 0 || est > budget) {
         let live = live_budget.unwrap_or(0);
         fwd.snapshot_refused("live-budget", est, live, live, is_tail);
+        spill_refused(fwd, pool, li, tokens, spans, is_tail, is_full, est);
         return Ok(None);
     }
     let budget = live_budget.map_or(pool.budget(), |live| live.min(pool.budget()));
@@ -611,11 +659,14 @@ fn take_snapshot(
             return Ok(None);
         }
         super::prefix::Prepare::Refused => {
+            spill_drained(fwd, pool);
             if pool.evictions > ev0 || pool.len() < len0 { fwd.flush_frees()?; }
             fwd.snapshot_refused("prepare-insert", est, budget, budget, is_tail);
+            spill_refused(fwd, pool, li, tokens, spans, is_tail, is_full, est);
             return Ok(None);
         }
     }
+    spill_drained(fwd, pool);
     if pool.evictions > ev0 || pool.len() < len0 {
         fwd.flush_frees()?;
         // Leg PFX5: a prompt-end tail's live check reads every rank; a node would otherwise keep these frees reserved for
@@ -630,6 +681,7 @@ fn take_snapshot(
         // end-of-request states keep the c8d968c single check (their evictions are accounting-only).
         if live < est && !is_tail {
             fwd.snapshot_refused("post-eviction", est, budget, live, is_tail);
+            spill_refused(fwd, pool, li, tokens, spans, is_tail, is_full, est);
             return Ok(None);
         }
         let mut rounds = 0usize;
@@ -639,8 +691,10 @@ fn take_snapshot(
             if fwd.fatal() || !fwd.live_reading_known() || rounds >= LIVE_EVICT_ROUNDS
                 || pool.evict_for_live(est - live, protect).is_none() {
                 fwd.snapshot_refused("post-eviction", est, budget, live, is_tail);
+                spill_refused(fwd, pool, li, tokens, spans, is_tail, is_full, est);
                 return Ok(None);
             }
+            spill_drained(fwd, pool);
             fwd.flush_frees()?;
             fwd.trim_peers()?;
             live = fwd.prefix_snapshot_budget(0, pos, est, active).unwrap_or(0);
@@ -649,6 +703,7 @@ fn take_snapshot(
     }
     let snap = fwd.snapshot(li, pos)?;
     let id = pool.insert_id_vl(tokens, spans, snap);
+    spill_drained(fwd, pool);
     if id.is_some() { m::inc(&m::PFX_SNAPS); } else { fwd.flush_frees()?; }
     Ok(id)
 }
@@ -726,24 +781,57 @@ fn admit(fwd: &mut dyn Forward, pool: Option<&mut PrefixPool>, cfg: &EngineCfg, 
     let mut cached = 0;
     let mut fed = Vec::new();
     let mut refused: Vec<u64> = Vec::new();
+    let mut refused_keys: Vec<u64> = Vec::new();
     if let Some(pool) = pool {
+        spill_drained(fwd, pool);
         // leg CE2: the forward checks every offered state BEFORE the lane is committed to it; a state it cannot resume this
         // prompt from exactly is skipped (one line, counted), the next usable one or a cold prefill serves the request
-        while let Some((id, pos)) = pool.lookup_skip_vl(&job.prompt, &job.image_spans, &refused) {
-            let snap = pool.snapshot(id).expect("entry exists");
-            if let Err(e) = fwd.can_resume(snap, pos, job.prompt.len()) {
-                let label = snap.min_suffix;
-                pool.refuse(id, pos);
-                refused.push(id);
-                crate::reprintln!("dsv41: prefix state at {pos} (min suffix {}) cannot resume this {}-token prompt ({e:#}); trying the next kept state or a cold prefill (velogb10_dsv41_prefix_resume_refused_total)",
-                                  label, job.prompt.len());
-                continue;
-            }
-            let state_pos = snap.pos;
-            match fwd.restore(li, snap) {
-                Ok(()) => {}
-                Err(e) => return Err((job, e)),
-            }
+        while let Some(hit) = pool.lookup_best(&job.prompt, &job.image_spans, &refused, &refused_keys) {
+            let pos = hit.pos();
+            let (state_pos, _tail) = match hit {
+                super::prefix::Hit::Ram { id, pos } => {
+                    let snap = pool.snapshot(id).expect("entry exists");
+                    if let Err(e) = fwd.can_resume(snap, pos, job.prompt.len()) {
+                        let label = snap.min_suffix;
+                        pool.refuse(id, pos);
+                        refused.push(id);
+                        crate::reprintln!("dsv41: prefix state at {pos} (min suffix {}) cannot resume this {}-token prompt ({e:#}); trying the next kept state or a cold prefill (velogb10_dsv41_prefix_resume_refused_total)",
+                                          label, job.prompt.len());
+                        continue;
+                    }
+                    let state_pos = snap.pos;
+                    match fwd.restore(li, snap) {
+                        Ok(()) => {}
+                        Err(e) => return Err((job, e)),
+                    }
+                    (state_pos, snap.tail)
+                }
+                super::prefix::Hit::Disk { key, pos } => {
+                    // leg SPILL1: the state is on NVMe; its header carries the same labels the pool matched
+                    let meta = pool.spill().and_then(|s| s.get(key)).map(|e| (e.pos, e.tail));
+                    let Some((sp, tl)) = meta else {
+                        pool.refuse_key(key, pos);
+                        refused_keys.push(key);
+                        continue;
+                    };
+                    if let Err(e) = fwd.can_resume_disk(sp, tl, pos, job.prompt.len()) {
+                        pool.refuse_key(key, pos);
+                        refused_keys.push(key);
+                        crate::reprintln!("dsv41: spilled state at {sp} cannot resume this {}-token prompt ({e:#}); trying the next kept state or a cold prefill", job.prompt.len());
+                        continue;
+                    }
+                    match fwd.restore_spilled(li, key) {
+                        Ok(Some(p)) => (p, tl),
+                        Ok(None) => {
+                            pool.refuse_key(key, pos);
+                            refused_keys.push(key);
+                            crate::reprintln!("dsv41: spilled state {key:016x} could not be restored on every rank; cold prefill");
+                            continue;
+                        }
+                        Err(e) => return Err((job, e)),
+                    }
+                }
+            };
             // leg CE3: a tail state resumes up to TAIL_BACK rows before its own end (the same prompt again, or its last tokens changed)
             if pos < state_pos {
                 if let Err(e) = fwd.truncate(li, pos) { return Err((job, e)); }

@@ -38,6 +38,7 @@ pub mod kern;
 pub(crate) mod kv_pool;
 pub mod launch;
 pub mod mem;
+pub mod spill_io;
 pub mod metrics;
 pub mod pa1;
 pub mod pd1;

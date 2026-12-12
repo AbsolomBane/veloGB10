@@ -194,6 +194,23 @@ pub trait Forward {
     /// already covers it); `est` the bytes it needed, `budget` the governor's allowance at the decision,
     /// `live` the real free bytes after evictions.
     fn snapshot_refused(&mut self, _reason: &'static str, _est: u64, _budget: u64, _live: u64, _is_tail: bool) {}
+    // ---- leg SPILL1: the NVMe tier (`--dsv41-kv-spill-dir`) ----
+    /// Write the state the pool just evicted to NVMe on every rank. `snap` keeps the device buffer alive until
+    /// the write completes. True = every rank accepted it (the head may index it).
+    fn spill_state(&mut self, _snap: &Snapshot, _key: u64) -> Result<bool> { Ok(false) }
+    /// Write `lane`'s live state at `pos` straight to NVMe (a state the pool refused). True = accepted.
+    fn spill_lane(&mut self, _lane: usize, _key: u64, _pos: usize, _want_tail: bool) -> Result<bool> { Ok(false) }
+    /// Restore a disk state into `lane`; `Some(state_pos)` = restored (the caller truncates to its own `at` when
+    /// that is lower), `None` = every rank released the lane and the request must cold-prefill.
+    fn restore_spilled(&mut self, _lane: usize, _key: u64) -> Result<Option<usize>> { Ok(None) }
+    /// The forward's own check on a disk state before it is restored (the RAM tier's `can_resume`).
+    fn can_resume_disk(&self, _state_pos: usize, _tail: bool, _at: usize, _prompt_len: usize) -> Result<()> { Ok(()) }
+    /// Delete a spilled state's files on every rank.
+    fn spill_delete(&mut self, _key: u64) -> Result<()> { Ok(()) }
+    /// Wait for `lane`'s pending spill/restore before its pages are reused.
+    fn spill_join(&mut self, _lane: usize) -> Result<()> { Ok(()) }
+    /// Whether the NVMe tier is on (the engine only drains/spills when it is).
+    fn spill_enabled(&self) -> bool { false }
     /// A forward that failed in a way that leaves it unusable says so: the lane loop stops.
     fn fatal(&self) -> bool { false }
     /// The lane loop is ending.

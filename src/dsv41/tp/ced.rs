@@ -855,6 +855,8 @@ pub struct TpSnap {
     /// leg CE3: a prompt-end state's DSpark taps (the prompt's last `min(pos, TAP_ROWS)` rows, as the taps buffer holds them),
     /// set by the serve program when it takes the state right after the prompt's last prefill call
     pub tail: Option<crate::dsv41::fwd::dev::Buf>,
+    /// leg SPILL1: the byte length of every region of `mem` in the spill file's order (rings, frontiers, planes)
+    pub lens: Vec<usize>,
 }
 
 impl TpSnap {
@@ -913,7 +915,16 @@ impl TpModel<'_> {
         } else {
             ln.vl_types[..ln.vl_types.len().min(ln.pos)].to_vec()
         };
-        Ok(TpSnap { pos: ln.pos, kind: ln.kind, hist: ln.hist.clone(), vl_types, mem, rings, srcs, bytes, tail: None })
+        // leg SPILL1: the region lengths in the spill file's order (rings, frontiers, planes)
+        let mut lens = Vec::new();
+        for w in &ln.win { lens.push(w.ring_q.bytes); lens.push(w.ring_s.bytes); }
+        for &(s, _, _, _, _, front) in &srcs {
+            if front.is_some() {
+                if let Some((a, b)) = &ln.src[&s].front { lens.push(a.bytes); lens.push(b.bytes); }
+            }
+        }
+        for &(_, n, _, _, _, _) in &srcs { lens.push(n * 288); lens.push(n * 64); lens.push(n * 4); }
+        Ok(TpSnap { pos: ln.pos, kind: ln.kind, hist: ln.hist.clone(), vl_types, mem, rings, srcs, bytes, tail: None, lens })
     }
 
     /// Restore a snapshot into lane `lane` (its state becomes the snapshot's; the Engram hash state from the tokens).
@@ -954,6 +965,108 @@ impl TpModel<'_> {
             None => crate::dsv41::engram::hash::NgramHashState::new(),
         };
         g.sync()
+    }
+}
+
+impl TpSnap {
+    /// Leg SPILL1: the spill layout of this state: per layer the ring pair, per source the frontiers, then the
+    /// three planes — the same order as `spill_io::region_lens`. The addresses point into `mem`.
+    pub fn spill_parts(&self) -> (Vec<(u64, u64)>, Vec<crate::dsv41::tp::spill_io::SrcLens>, Vec<u64>) {
+        let base = self.mem.ptr();
+        let mut it = self.lens.iter().copied();
+        let mut rings = Vec::with_capacity(self.rings.len());
+        let mut addrs = Vec::with_capacity(self.lens.len());
+        for &(q, s) in &self.rings {
+            let (ql, sl) = (it.next().unwrap_or(0), it.next().unwrap_or(0));
+            rings.push((ql as u64, sl as u64));
+            addrs.push(base + q as u64);
+            addrs.push(base + s as u64);
+        }
+        let mut srcs = Vec::with_capacity(self.srcs.len());
+        for &(l, n, _, _, _, front) in &self.srcs {
+            let f = match front {
+                Some((a_off, b_off)) => {
+                    let (al, bl) = (it.next().unwrap_or(0) as u64, it.next().unwrap_or(0) as u64);
+                    addrs.push(base + a_off as u64);
+                    addrs.push(base + b_off as u64);
+                    Some((al, bl))
+                }
+                None => None,
+            };
+            srcs.push(crate::dsv41::tp::spill_io::SrcLens { layer: l as u64, groups: n as u64,
+                kv: (n * 288) as u64, iq: (n * 64) as u64, is: (n * 4) as u64, front: f });
+        }
+        for &(_, _, kv, iq, is, _) in &self.srcs {
+            addrs.push(base + kv as u64);
+            addrs.push(base + iq as u64);
+            addrs.push(base + is as u64);
+        }
+        (rings, srcs, addrs)
+    }
+
+    /// Leg SPILL1: give up the state's device buffers (the writer keeps them alive until it is done).
+    pub fn into_buffers(self) -> (crate::dsv41::fwd::dev::Buf, Option<crate::dsv41::fwd::dev::Buf>) { (self.mem, self.tail) }
+}
+
+impl TpModel<'_> {
+    /// Leg SPILL1: the lane's live state as a spill layout (region lengths, device addresses) without allocating
+    /// anything: the rings and frontiers are the volatile part, the three planes are append-only by position.
+    pub fn lane_spill_parts(&self, lane: usize) -> Result<(Vec<(u64, u64)>, Vec<crate::dsv41::tp::spill_io::SrcLens>, Vec<u64>, Vec<usize>)> {
+        let ln = self.lanes.get(lane).context("spill: invalid lane")?;
+        let mut rings = Vec::with_capacity(ln.win.len());
+        let mut lens = Vec::new();
+        let mut addrs = Vec::new();
+        for w in &ln.win {
+            rings.push((w.ring_q.bytes as u64, w.ring_s.bytes as u64));
+            lens.push(w.ring_q.bytes); addrs.push(w.ring_q.ptr());
+            lens.push(w.ring_s.bytes); addrs.push(w.ring_s.ptr());
+        }
+        let mut keys: Vec<usize> = ln.src.keys().copied().collect();
+        keys.sort_unstable();
+        let mut srcs = Vec::with_capacity(keys.len());
+        for &s in &keys {
+            let st = &ln.src[&s];
+            let n = st.n_groups;
+            let front = st.front.as_ref().map(|(a, b)| (a.bytes as u64, b.bytes as u64));
+            if let Some((a, b)) = &st.front { lens.push(a.bytes); addrs.push(a.ptr()); lens.push(b.bytes); addrs.push(b.ptr()); }
+            srcs.push(crate::dsv41::tp::spill_io::SrcLens { layer: s as u64, groups: n as u64,
+                kv: (n * 288) as u64, iq: (n * 64) as u64, is: (n * 4) as u64, front });
+        }
+        for &s in &keys {
+            let st = &ln.src[&s];
+            let n = st.n_groups;
+            lens.push(n * 288); addrs.push(st.kv_main.ptr());
+            lens.push(n * 64); addrs.push(st.iq.ptr());
+            lens.push(n * 4); addrs.push(st.is.ptr());
+        }
+        Ok((rings, srcs, addrs, lens))
+    }
+
+    /// Leg SPILL1: make `lane` hold the state a spill file describes (its payload is already in the lane's buffers).
+    pub fn restore_meta(&mut self, lane: usize, pos: usize, kind: crate::dsv41::ced::schedule::StateKind, hist: Vec<u32>, vl_types: Vec<i8>,
+                        srcs: &[(usize, usize)]) -> Result<()> {
+        let hash = match self.hasher.as_ref() {
+            Some(hs) => {
+                let t0 = hist.len().saturating_sub(self.cfg.engram_max_ngram - 1);
+                let tail = &hist[t0..];
+                if vl_types.is_empty() { hs.state_at(pos as u64, tail, None)? }
+                else {
+                    let live_tail: Vec<bool> = (t0..hist.len()).map(|p| vl_types.get(p).copied().unwrap_or(-1) < 0).collect();
+                    hs.state_at(pos as u64, tail, Some(&live_tail))?
+                }
+            }
+            None => crate::dsv41::engram::hash::NgramHashState::new(),
+        };
+        let ln = self.lanes.get_mut(lane).context("spill: invalid lane")?;
+        ln.pos = pos;
+        ln.kind = kind;
+        ln.hist = hist;
+        ln.vl_types = vl_types;
+        ln.vl_row_ops.clear();
+        ln.vl_aligner = None;
+        for &(l, n) in srcs { if let Some(st) = ln.src.get_mut(&l) { st.n_groups = n; } }
+        ln.hash = hash;
+        self.f.g.sync()
     }
 }
 
