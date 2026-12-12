@@ -23,7 +23,7 @@ use super::fwd::{TpLayer, TpModel, HEAD_MAX};
 use crate::dsv41::config::Dsv41Config;
 use crate::dsv41::weights::{BackendKind, DenseWeight};
 use anyhow::Result;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -298,14 +298,83 @@ pub fn pool_allowance(pool_bytes: u64, avail: u64, floor: u64, reserve: u64, max
     (pool_bytes as i128 + free).clamp(0, max as i128) as u64
 }
 
+/// The same allowance from the already-subtracted free bytes of the tightest rank.
+pub fn pool_allowance_free(pool_bytes: u64, free: u64, reserve: u64, max: u64) -> u64 {
+    (pool_bytes as i128 + free as i128 - reserve as i128).clamp(0, max as i128) as u64
+}
+
+/// Per-rank memory samples the nodes report over the per-step control channel (rank 0 is the head).
+static NODE_WORD: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+static NODE_STAMP: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Pack a node's (MemAvailable, floor) into the 32-bit word the agree channel carries:
+/// avail in MiB (17 bits, up to 128 GiB), floor in GB (10 bits, up to 1023 GB).
+pub fn pack_node_mem(avail: u64, floor: u64) -> u32 {
+    let a = (avail >> 20).min(0x1FFFF) as u32;
+    let f = (floor / 1_000_000_000).min(0x3FF) as u32;
+    (a << 10) | f
+}
+pub fn unpack_node_mem(w: u32) -> (u64, u64) {
+    (((w >> 10) as u64) << 20, ((w & 0x3FF) as u64) * 1_000_000_000)
+}
+
+/// The head records one node's sample; `seq` is the probe sequence it came from.
+pub fn set_node_sample(rank: usize, word: u32, seq: u64) {
+    if rank == 0 || rank >= 8 { return; }
+    NODE_WORD[rank].store(word, Relaxed);
+    NODE_STAMP[rank].store(seq, Relaxed);
+}
+pub fn next_probe_seq() -> u64 { PROBE_SEQ.fetch_add(1, Relaxed) + 1 }
+
 /// The head's governor: samples MemAvailable at most every `every` and returns the pool's allowance.
-pub struct Governor { pub floor: u64, pub reserve: u64, pub max: u64, reserve_snap: bool, every: Duration, last: Option<Instant>, pub last_allowance: Option<u64>, trimmed: Option<Instant> }
+pub struct Governor { pub floor: u64, pub reserve: u64, pub max: u64, reserve_snap: bool, world: usize, every: Duration, last: Option<Instant>, pub last_allowance: Option<u64>, trimmed: Option<Instant>, warned: Option<Instant> }
 
 impl Governor {
     /// `max` = the pool's asked budget; `snap_max` = one prefix state of the longest context.
     pub fn new(max: u64, snap_max: u64, reserve_snap: bool) -> Governor {
         let reserve = if reserve_snap { RESERVE + snap_max } else { RESERVE };
-        Governor { floor: floor(), reserve, max, reserve_snap, every: Duration::from_millis(250), last: None, last_allowance: None, trimmed: None }
+        Governor { floor: floor(), reserve, max, reserve_snap, world: 1, every: Duration::from_millis(250), last: None, last_allowance: None, trimmed: None, warned: None }
+    }
+
+    /// The TP world size: the allowance follows the tightest rank, not only the head.
+    pub fn set_world(&mut self, world: usize) { self.world = world; }
+
+    /// Whether the 250 ms sample is due (the caller sends one memory probe before polling).
+    pub fn sample_due(&self) -> bool { self.last.map_or(true, |t| t.elapsed() >= self.every) }
+
+    /// The node samples; `None` for a rank whose sample is missing or older than two probes (500 ms).
+    fn node_samples(&self) -> Vec<Option<(u64, u64)>> {
+        if self.world < 2 { return Vec::new(); }
+        let seq = PROBE_SEQ.load(Relaxed);
+        (1..self.world).map(|r| {
+            let stamp = NODE_STAMP[r].load(Relaxed);
+            if seq != 0 && seq.saturating_sub(stamp) <= 2 { Some(unpack_node_mem(NODE_WORD[r].load(Relaxed))) } else { None }
+        }).collect()
+    }
+
+    /// Free bytes above the floor on the tightest rank; a missing/stale node sample falls back to the head alone.
+    fn tightest_free(&mut self, head_avail: u64, nodes: &[Option<(u64, u64)>]) -> u64 {
+        let mut free = head_avail.saturating_sub(self.floor);
+        let mut complete = true;
+        for n in nodes {
+            match n {
+                Some((avail, floor)) => free = free.min(avail.saturating_sub(*floor)),
+                None => complete = false,
+            }
+        }
+        if !complete {
+            self.warn_once();
+            return head_avail.saturating_sub(self.floor);
+        }
+        free
+    }
+
+    fn warn_once(&mut self) {
+        if self.warned.map_or(true, |t| t.elapsed() >= Duration::from_secs(60)) {
+            crate::reprintln!("dsv41 prefix governor: a node's memory sample is missing or stale; using the head-only allowance (a node may be over-committed)");
+            self.warned = Some(Instant::now());
+        }
     }
 
     pub fn limits_pool(&self) -> bool { self.floor > 0 || !self.reserve_snap }
@@ -313,21 +382,29 @@ impl Governor {
     /// Reclaim allocator slack before committing to a cut. A tail that does not fit the last sample may
     /// request a fresh reading at the end of prefill. Both paths apply the same floor, reserve and cap.
     pub fn poll(&mut self, pool_bytes: u64, tail_bytes: Option<u64>, reclaim: Option<impl FnOnce()>) -> Option<u64> {
-        self.poll_with(pool_bytes, tail_bytes, avail, reclaim)
+        let nodes = self.node_samples();
+        self.poll_with_nodes(pool_bytes, tail_bytes, &nodes, avail, reclaim)
     }
 
-    fn poll_with(&mut self, pool_bytes: u64, tail_bytes: Option<u64>, mut read: impl FnMut() -> Option<u64>,
+    fn poll_with(&mut self, pool_bytes: u64, tail_bytes: Option<u64>, read: impl FnMut() -> Option<u64>,
                  reclaim: Option<impl FnOnce()>) -> Option<u64> {
+        self.poll_with_nodes(pool_bytes, tail_bytes, &[], read, reclaim)
+    }
+
+    fn poll_with_nodes(&mut self, pool_bytes: u64, tail_bytes: Option<u64>, nodes: &[Option<(u64, u64)>],
+                       mut read: impl FnMut() -> Option<u64>, reclaim: Option<impl FnOnce()>) -> Option<u64> {
         if tail_bytes.is_none() && self.last.is_some_and(|t| t.elapsed() < self.every) { return None; }
         self.last = Some(Instant::now());
         let mut a = read()?;
-        let mut al = if self.limits_pool() { pool_allowance(pool_bytes, a, self.floor, self.reserve, self.max) } else { self.max };
+        let mut free_min = self.tightest_free(a, nodes);
+        let mut al = if self.limits_pool() { pool_allowance_free(pool_bytes, free_min, self.reserve, self.max) } else { self.max };
         let need = pool_bytes.max(tail_bytes.unwrap_or(0)).min(self.max);
         if let Some(reclaim) = reclaim {
             if al < need {
                 if let Some(after) = self.reclaim_and_read(a, read, reclaim) {
                     a = after;
-                    al = pool_allowance(pool_bytes, a, self.floor, self.reserve, self.max);
+                    free_min = self.tightest_free(a, nodes);
+                    al = pool_allowance_free(pool_bytes, free_min, self.reserve, self.max);
                 }
             }
         }
@@ -346,10 +423,15 @@ impl Governor {
         let Some(free) = read() else { return Some(0); };
         let overhead = pos as u64 * 9 + 32 * MIB;
         let reserve = self.reserve + overhead;
-        let budget = pool_allowance(pool_bytes, free, self.floor, reserve, self.max);
+        let nodes = self.node_samples();
+        let free_min = self.tightest_free(free, &nodes);
+        let budget = pool_allowance_free(pool_bytes, free_min, reserve, self.max);
         if budget >= bytes { return Some(budget); }
         let after = self.reclaim_and_read(free, read, reclaim);
-        Some(after.map_or(0, |a| pool_allowance(pool_bytes, a, self.floor, reserve, self.max)))
+        Some(after.map_or(0, |a| {
+            let fm = self.tightest_free(a, &nodes);
+            pool_allowance_free(pool_bytes, fm, reserve, self.max)
+        }))
     }
 
     fn reclaim_and_read(&mut self, before: u64, read: impl FnOnce() -> Option<u64>,
@@ -461,6 +543,69 @@ mod tests {
         let later = g.poll_with(0, Some(tail), || Some(6_682_242_816), Some(|| panic!("trim rate limit"))).unwrap();
         assert_eq!(later, 635_474_944);
         assert!(later < tail, "a genuinely insufficient free budget remains binding");
+    }
+
+    #[test]
+    fn node_mem_allowance_follows_the_tightest_rank() {
+        let cfg = cfg();
+        let mut g = Governor::new(16 * GIB, snap_bytes(&cfg, 1_048_576), true);
+        g.set_world(2);
+        g.floor = 5_000_000_000;
+        let head = 35_000_000_000u64;
+        let a = g.poll_with_nodes(0, None, &[Some((16_000_000_000u64, 5_000_000_000u64))], || Some(head), None::<fn()>).unwrap();
+        let head_only = pool_allowance(0, head, g.floor, g.reserve, g.max);
+        assert!(a < head_only, "the node's 11 GB free must bind below the head's 30 GB: {a} vs {head_only}");
+        assert_eq!(a, pool_allowance_free(0, 11_000_000_000, g.reserve, g.max));
+    }
+
+    #[test]
+    fn node_mem_missing_sample_falls_back_to_head_only() {
+        let cfg = cfg();
+        let mut g = Governor::new(16 * GIB, snap_bytes(&cfg, 1_048_576), true);
+        g.set_world(2);
+        g.floor = 5_000_000_000;
+        let head = 35_000_000_000u64;
+        let a = g.poll_with_nodes(0, None, &[None], || Some(head), None::<fn()>).unwrap();
+        assert_eq!(a, pool_allowance(0, head, g.floor, g.reserve, g.max));
+    }
+
+    #[test]
+    fn node_mem_stale_sample_falls_back_to_head_only() {
+        // node_samples() maps a stale stamp to None; the policy is the same as a missing sample.
+        let cfg = cfg();
+        let mut g = Governor::new(16 * GIB, snap_bytes(&cfg, 1_048_576), true);
+        g.set_world(2);
+        g.floor = 5_000_000_000;
+        let head = 35_000_000_000u64;
+        let a = g.poll_with_nodes(0, None, &[None], || Some(head), None::<fn()>).unwrap();
+        assert_eq!(a, pool_allowance(0, head, g.floor, g.reserve, g.max));
+    }
+
+    #[test]
+    fn tp2_opt_in_reserve_is_unchanged_with_node_samples() {
+        let cfg = cfg();
+        let mut g = Governor::new(6 * GIB, snap_bytes(&cfg, 1_048_576), false);
+        g.set_world(2);
+        g.floor = 3_500_000_000;
+        let a = g.poll_with_nodes(0, None, &[Some((16_000_000_000u64, 3_500_000_000u64))], || Some(35_000_000_000), None::<fn()>).unwrap();
+        assert_eq!(g.reserve, RESERVE, "the TP2 single-lane opt-in keeps RESERVE only");
+        assert_eq!(a, pool_allowance_free(0, 12_500_000_000, RESERVE, g.max));
+    }
+
+    #[test]
+    fn node_mem_never_increases_the_head_only_allowance() {
+        let cfg = cfg();
+        let mut g = Governor::new(16 * GIB, snap_bytes(&cfg, 1_048_576), true);
+        g.set_world(3);
+        g.floor = 5_000_000_000;
+        let head = 35_000_000_000u64;
+        let head_only = pool_allowance(0, head, g.floor, g.reserve, g.max);
+        for nodes in [vec![Some((16_000_000_000u64, 5_000_000_000u64)), Some((40_000_000_000u64, 5_000_000_000u64))],
+                      vec![Some((40_000_000_000u64, 5_000_000_000u64)), Some((40_000_000_000u64, 5_000_000_000u64))]] {
+            g.last = None;
+            let a = g.poll_with_nodes(0, None, &nodes, || Some(head), None::<fn()>).unwrap();
+            assert!(a <= head_only, "{a} > {head_only}");
+        }
     }
 
     #[test]

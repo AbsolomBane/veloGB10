@@ -76,7 +76,12 @@ pub enum Op {
     StartBatch { count: usize, mask: u32, sup_mask: u32 },
     /// JSON-schema constrained decoding bitset for `lane` (`active` = payload carries allowed u32 words; `nospec` = disable speculation on this lane)
     SchemaMask { lane: usize, active: bool, nospec: bool },
+    /// leg NM1: report this rank's (MemAvailable, floor) to the head over the per-step control channel
+    MemProbe,
 }
+
+/// leg NM1: the head's word in the node-memory probe (the nodes' words carry their own sample).
+const MEM_PROBE_MAGIC: u32 = 0x4D45_4D50;
 
 fn halves(v: u32) -> [f32; 2] { [(v & 0xFFFF) as f32, (v >> 16) as f32] }
 fn join(a: f32, b: f32) -> u32 { (a as u32) | ((b as u32) << 16) }
@@ -146,6 +151,7 @@ impl Op {
             Op::PrefillBatch { count, mask, taps_mask } => (15.0, vec![count as f32, mask as f32, taps_mask as f32]),
             Op::StartBatch { count, mask, sup_mask } => (16.0, vec![count as f32, mask as f32, sup_mask as f32]),
             Op::SchemaMask { lane, active, nospec } => (17.0, vec![lane as f32, active as u8 as f32, nospec as u8 as f32]),
+            Op::MemProbe => (18.0, vec![]),
         };
         h[0] = code;
         for (i, v) in a.iter().enumerate() { h[1 + i] = *v; }
@@ -181,6 +187,7 @@ impl Op {
             15 => Op::PrefillBatch { count: u(1), mask: h[2] as u32, taps_mask: h[3] as u32 },
             16 => Op::StartBatch { count: u(1), mask: h[2] as u32, sup_mask: h[3] as u32 },
             17 => Op::SchemaMask { lane: u(1), active: h[2] != 0.0, nospec: h[3] != 0.0 },
+            18 => Op::MemProbe,
             c => bail!("unknown op code {c} in the serve header (head and node run different builds?)"),
         })
     }
@@ -190,7 +197,7 @@ impl Op {
                      Op::Release { .. } => "release", Op::Snap { .. } => "snap", Op::Restore { .. } => "restore", Op::Free { .. } => "free",
                      Op::Truncate { .. } => "truncate", Op::Score { .. } => "score", Op::Force { .. } => "force", Op::Cut { .. } => "cut",
                      Op::Park => "park", Op::SetVl { .. } => "set_vl", Op::PrefillBatch { .. } => "prefill_batch", Op::StartBatch { .. } => "start_batch",
-                     Op::SchemaMask { .. } => "schema_mask" }
+                     Op::SchemaMask { .. } => "schema_mask", Op::MemProbe => "mem_probe" }
     }
 }
 
@@ -382,6 +389,18 @@ impl<'a> TpServe<'a> {
         match op {
             Op::Nop => { self.upkeep(Some(std::time::Duration::from_secs(120))); }
             Op::Park => { self.upkeep(Some(std::time::Duration::from_secs(120))); self.idle.mark_parked(); }
+            Op::MemProbe => {
+                if self.rank == 0 {
+                    self.upkeep(None);
+                    let samples = self.guard.mem_probe(0, MEM_PROBE_MAGIC)?;
+                    let seq = super::mem::next_probe_seq();
+                    for (r, w) in samples { super::mem::set_node_sample(r, w, seq); }
+                } else {
+                    self.upkeep(Some(std::time::Duration::from_secs(1)));
+                    let word = super::mem::pack_node_mem(super::mem::avail().unwrap_or(0), super::mem::floor());
+                    let _ = self.guard.mem_probe(self.rank, word)?;
+                }
+            }
             Op::Shutdown => {}
             Op::SetVl { lane, len } => {
                 let words = self.m.bcast_tokens(if self.rank == 0 { Some(toks.context("the head must give packed vl_types")?.to_vec()) } else { None })?;
@@ -1418,6 +1437,7 @@ impl<'a, 'b> TpForward<'a, 'b> {
     pub fn pool_line(&mut self, budget: u64) -> Option<String> {
         let snap_max = super::mem::snap_bytes(self.s.m.cfg, self.max_seq);
         let g = self.gov.get_or_insert_with(|| super::mem::Governor::new(budget, snap_max, self.reserve_snap));
+        g.set_world(self.s.m.world);
         let free = super::mem::avail()?;
         if !g.limits_pool() { return None; }
         let a = super::mem::pool_allowance(0, free, g.floor, g.reserve, budget);
@@ -1522,9 +1542,18 @@ impl Forward for TpForward<'_, '_> {
     fn pool_allowance(&mut self, pool_bytes: u64, budget: u64) -> Option<u64> {
         if self.dead { return None; }
         let prioritize = self.prioritizes_prefix_tail();
+        // leg NM1: refresh every node's memory sample at the governor's 250 ms cadence before deciding.
+        // While the nodes are parked there is no collective: keep them parked and fall back to the last sample.
+        if !self.s.idle.parked() && self.gov.as_ref().map_or(true, |g| g.sample_due()) {
+            if let Err(e) = self.op(Op::MemProbe, None) {
+                crate::reprintln!("dsv41 prefix governor: the node memory probe failed: {e:#}");
+                return None;
+            }
+        }
         let g = self.gov.get_or_insert_with(|| {
             super::mem::Governor::new(budget, super::mem::snap_bytes(self.s.m.cfg, self.max_seq), self.reserve_snap)
         });
+        g.set_world(self.s.m.world);
         g.max = budget;
         let s = &mut self.s;
         // A failed initial MemAvailable read must not open the full pool while the watchdog is enabled.

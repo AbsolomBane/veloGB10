@@ -535,6 +535,55 @@ pub fn agree_ext(step: u64, accept_count: u8, k_verify: u8, hash: u32) -> Option
 }
 
 
+/// TP node-memory probe (leg NM1): the head gathers every node's packed (MemAvailable, floor) word
+/// over the same per-step control channel the agree guard uses; a node sends its own word. It rides
+/// the 250 ms governor sample, so it adds no per-token traffic and the 32-byte frame shape is unchanged.
+pub fn mem_probe(step: u64, rank: usize, word: u32) -> Option<Vec<(usize, u32)>> {
+    let c = TRACE_CTX.load(std::sync::atomic::Ordering::Relaxed);
+    if c == 0 { return None; }
+    let ctx = c as *mut NetCtx;
+    let world = unsafe { net_world(ctx) };
+    // A raw token: the low 32 bits are the sample word (agree_token() would fold it through agree_word()).
+    let tok = ((step & 0xFF_FFFF) << 40) | (word as u64);
+    if world <= 2 {
+        let got = unsafe { net_agree(ctx, tok, 0xFF_FFFF << 40, (step & 0xFF_FFFF) << 40) };
+        if got == 0 { return None; }
+        return Some(if rank == 0 { vec![(1, (got & 0xFFFF_FFFF) as u32)] } else { Vec::new() });
+    }
+    const NBYTES: usize = 32;
+    let send = unsafe { net_ctrl_send_hptr(ctx) as *mut u64 };
+    unsafe {
+        std::ptr::write_unaligned(send, tok);
+        std::ptr::write_unaligned(send.add(1), 0);
+        std::ptr::write_unaligned(send.add(2), net_device_epoch(ctx));
+    }
+    if rank == 0 {
+        let rc1 = unsafe { net_exchange_all_peers(ctx, NBYTES as c_int, 0) };
+        if rc1 != 0 { return None; }
+        let mut out = Vec::with_capacity(world as usize - 1);
+        for r in 1..world as usize {
+            let slot = unsafe { net_ctrl_recv_hptr(ctx, r as c_int) as *const u64 };
+            let peer_val = unsafe { std::ptr::read_unaligned(slot) };
+            out.push((r, (peer_val & 0xFFFF_FFFF) as u32));
+        }
+        unsafe {
+            std::ptr::write_unaligned(send, 0);
+            std::ptr::write_unaligned(send.add(1), 0);
+        }
+        let rc2 = unsafe { net_exchange_all_peers(ctx, NBYTES as c_int, 0) };
+        if rc2 != 0 { return None; }
+        return Some(out);
+    }
+    let rc1 = unsafe { net_exchange_one(ctx, 0, NBYTES as c_int) };
+    if rc1 != 0 { return None; }
+    let rc2 = unsafe { net_exchange_one(ctx, 0, NBYTES as c_int) };
+    if rc2 != 0 { return None; }
+    let slot = unsafe { net_ctrl_recv_hptr(ctx, 0) as *const u64 };
+    let status = unsafe { std::ptr::read_unaligned(slot.add(1)) };
+    if status != 0 { return None; }
+    Some(Vec::new())
+}
+
 /// Abort the registered TP link (cooperative stop: the abort STATUS word makes in-flight kernels
 /// no-op through the stream rather than trapping, I9). No-op on a single-node run. Used by the
 /// per-step agreement guard (TP item D) to take both ranks down together on a proven divergence.

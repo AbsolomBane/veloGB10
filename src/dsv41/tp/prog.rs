@@ -68,6 +68,15 @@ impl Guard {
             None => bail!("dsv41 TP agree: the link aborted or the peer did not arrive (step {}, {what})", self.step),
         }
     }
+
+    /// The 250 ms node-memory probe: the head gathers every node's packed (MemAvailable, floor) word;
+    /// a node sends its own. It rides the same per-step control channel as the agree guard.
+    pub fn mem_probe(&mut self, rank: usize, word: u32) -> Result<Vec<(usize, u32)>> {
+        self.step += 1;
+        if self.world < 2 { return Ok(Vec::new()); }
+        crate::net::mem_probe(self.step, rank, word)
+            .ok_or_else(|| anyhow::anyhow!("dsv41 TP memory probe: the link aborted or a peer did not arrive (step {})", self.step))
+    }
 }
 
 fn mem_info() -> (u64, u64) {
