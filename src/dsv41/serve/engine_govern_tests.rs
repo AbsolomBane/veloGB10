@@ -170,6 +170,7 @@ fn live_deficit_at_8gb() -> u64 {
 
 #[test]
 fn tp2_governor_keeps_repeated_prompt_and_content_only_followup_between_samples() {
+    let _l = mem::SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut fwd = ForwardStub::new(true, vec![Some(ALLOWANCE), None, Some(ALLOWANCE), None]);
     let cfg = config::Dsv41Config::from_value(&config::test_config_json(), None).unwrap();
     let mut pool = PrefixPool::new(ASKED, MIN_KEEP);
@@ -210,6 +211,7 @@ fn tp2_governor_keeps_repeated_prompt_and_content_only_followup_between_samples(
 
 #[test]
 fn forward_without_governor_still_applies_generic_uma_pressure() {
+    let _l = mem::SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut fwd = ForwardStub::new(false, Vec::new());
     let cfg = config::Dsv41Config::from_value(&config::test_config_json(), None).unwrap();
     let mut pool = PrefixPool::new(ASKED, MIN_KEEP);
@@ -225,6 +227,7 @@ const AFTER_TURN_3: u64 = 635_474_944;
 
 #[test]
 fn long_repeat_recaptures_a_tail_when_the_measured_allowance_recovers() {
+    let _l = mem::SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut fwd = ForwardStub::long_tp();
     let mut pool = PrefixPool::new(RECOVERED, MIN_KEEP);
     let prompt = vec![42; LONG];
@@ -249,6 +252,7 @@ fn long_repeat_recaptures_a_tail_when_the_measured_allowance_recovers() {
 
 #[test]
 fn content_only_long_turns_roll_the_tail_between_requests_with_room_for_one() {
+    let _l = mem::SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut fwd = ForwardStub::long_tp();
     let mut pool = PrefixPool::new(RECOVERED, MIN_KEEP);
     let mut prompt = vec![42; LONG];
@@ -272,6 +276,7 @@ fn content_only_long_turns_roll_the_tail_between_requests_with_room_for_one() {
 
 #[test]
 fn tight_tp_keeps_small_mids_and_leaves_room_for_the_prompt_tail() {
+    let _l = mem::SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fwd = ForwardStub::long_tp();
     let mut pool = PrefixPool::new(1_050_000_000, MIN_KEEP);
     assert!(keep_mid_checkpoint(&fwd, &pool, 131_072, LONG));
@@ -282,6 +287,7 @@ fn tight_tp_keeps_small_mids_and_leaves_room_for_the_prompt_tail() {
 
 #[test]
 fn tp2_does_not_copy_a_near_full_checkpoint_that_the_tail_would_prune() {
+    let _l = mem::SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fwd = ForwardStub::long_tp();
     let tail_bytes = fwd.state_bytes_for(LONG, true).unwrap();
     let near_tail = LONG - 3_120;
@@ -297,6 +303,7 @@ fn tp2_does_not_copy_a_near_full_checkpoint_that_the_tail_would_prune() {
 
 #[test]
 fn refused_long_tail_leaves_its_best_mid_checkpoint() {
+    let _l = mem::SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut fwd = ForwardStub::long_tp();
     let mut pool = PrefixPool::new(AFTER_TURN_3, MIN_KEEP);
     let mut cfg = EngineCfg::simple(1, vec![1]);
@@ -321,6 +328,7 @@ fn refused_long_tail_leaves_its_best_mid_checkpoint() {
 
 #[test]
 fn refused_tail_in_a_batched_prefill_keeps_the_mid_checkpoint() {
+    let _l = mem::SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Leg PFX5 (Sol's review of fix4): the batched short/tail prefill pruned the lane's unhit mids even when its tail was
     // refused; the single-lane path above keeps them. Same setup, through `prefill_batch_lanes`.
     let mut fwd = ForwardStub::long_tp();
@@ -347,6 +355,7 @@ fn refused_tail_in_a_batched_prefill_keeps_the_mid_checkpoint() {
 
 #[test]
 fn rollover_prefers_the_strict_ancestor_to_an_unrelated_tail() {
+    let _l = mem::SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut fwd = ForwardStub::long_tp();
     let mut pool = PrefixPool::new(RECOVERED, MIN_KEEP);
     let other = vec![73; 300_000];
@@ -364,6 +373,7 @@ fn rollover_prefers_the_strict_ancestor_to_an_unrelated_tail() {
 
 #[test]
 fn tp2_970k_repeated_prompt_keeps_the_tail_after_the_hit() {
+    let _l = mem::SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut fwd = ForwardStub::long_tp_with_memory(false);
     let mut pool = PrefixPool::new(ASKED, MIN_KEEP);
     let prompt = vec![42; LONG];
@@ -380,6 +390,7 @@ fn tp2_970k_repeated_prompt_keeps_the_tail_after_the_hit() {
 
 #[test]
 fn tp2_970k_three_turn_chat_every_turn_cached() {
+    let _l = mem::SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut fwd = ForwardStub::long_tp_with_memory(false);
     let mut pool = PrefixPool::new(ASKED, MIN_KEEP);
     govern_with(&mut fwd, &mut pool, ASKED, || panic!("TP owns its allowance"));
@@ -404,6 +415,7 @@ fn tp2_970k_three_turn_chat_every_turn_cached() {
 
 #[test]
 fn tp2_live_snapshot_guard_rechecks_after_eviction_and_refuses_missing_samples() {
+    let _l = mem::SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut fwd = ForwardStub::long_tp_with_memory(false);
     let mut pool = PrefixPool::new(ASKED, MIN_KEEP);
     let mut prompt = vec![42; LONG];

@@ -695,8 +695,11 @@ impl Governor {
         let Some(mut free) = read() else { self.unknown = true; return Some(0); };
         let mut reclaim = Some(reclaim);
         if bytes >= SNAP_TRIM_MIN {
-            if let Some(after) = self.reclaim_and_read(free, || read(), reclaim.take().expect("one reclaim")) {
-                free = after;
+            match self.reclaim_and_read(free, || read(), reclaim.take().expect("one reclaim")) {
+                Some(after) => free = after,
+                // Leg PFX5: the re-read after the trim failed. Fail closed like the small-state branch: the pre-trim
+                // reading must not authorize the copy nor size a retry's victim.
+                None => { self.unknown = true; return Some(0); }
             }
         }
         let overhead = pos as u64 * 9 + 32 * MIB;
@@ -1042,6 +1045,28 @@ mod tests {
         assert!(!g.reading_unknown());
         assert_eq!(g.snapshot_budget(GIB, 0, 32 * MIB, 1, 1000, || None, || {}), Some(0));
         assert!(g.reading_unknown(), "an unreadable MemAvailable is unknown too");
+    }
+
+    #[test]
+    fn pfx5_large_state_failed_reread_after_its_trim_is_unknown() {
+        // Sol's review of fix5b: a state >= 64 MiB trims and re-reads MemAvailable before its estimate. A failed re-read
+        // must fail closed (0, unknown) like the small-state branch, not reuse the pre-trim reading.
+        let _g = SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = Governor::new(6 * GIB, 0, false);
+        g.floor = 3_500_000_000;
+        g.set_world(1);
+        g.set_kv_pool_guard(true);
+        let avail = 9_000_000_000u64;   // plenty: the stale first reading alone would authorize the copy
+        let mut reads = [Some(avail), None].into_iter();
+        let mut trims = 0;
+        let b = g.snapshot_budget(0, 315_498, 283_717_376, 1, 1000, || reads.next().flatten(), || trims += 1);
+        assert_eq!(trims, 1, "the large state trims first");
+        assert_eq!(b, Some(0), "a failed re-read after the trim must not reuse the pre-trim reading");
+        assert!(g.reading_unknown());
+        // within the trim's 1 s gap there is no re-read: the first reading stands and the state fits
+        let b = g.snapshot_budget(0, 315_498, 283_717_376, 1, 1000, || Some(avail), || trims += 1).unwrap();
+        assert_eq!(trims, 1);
+        assert!(b >= 283_717_376 && !g.reading_unknown());
     }
 
     #[test]
