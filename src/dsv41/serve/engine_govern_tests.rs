@@ -512,7 +512,6 @@ impl Forward for TraceStub {
         match (pos, is_tail) {
             (TRACE_A_PROMPT, true) => Some(TRACE_TAIL),
             (304_362, false) => Some(273_806_080),
-            (304_377, true) => Some(277_750_528),      // agent B's turn-2 prompt-end tail (fix4 run, 22:04:37)
             _ => None,
         }
     }
@@ -620,10 +619,8 @@ fn refused_tail_reports_its_reason_and_numbers() {
     assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1, &[a_mid]).unwrap().is_none());
     assert_eq!(fwd.refused.len(), 1);
     let (reason, est, _budget, live, tail) = fwd.refused[0];
-    // leg PFX6: only tails, the protected mid and two sub-segment mids remain, so no eviction can return the memory:
-    // refused up front, before the accounting pass spends the two mids
-    assert_eq!(reason, "live-budget", "no eviction could make room");
-    assert_eq!(pool.evictions, ev0, "nothing is spent on a tail that cannot fit");
+    assert_eq!(reason, "post-eviction", "only tails and the protected mid remain");
+    assert_eq!(pool.evictions - ev0, 2, "the accounting pass must try the two small frees");
     assert_eq!((est, tail), (TRACE_TAIL, true));
     assert!(live < est, "the live free bytes are reported: {live} < {est}");
     assert!(pool.snapshot(b_tail).is_some() && pool.snapshot(a_mid).is_some());
@@ -723,59 +720,4 @@ fn retry_stops_on_an_unknown_reading() {
     assert_eq!(fwd.refused.last().map(|r| (r.0, r.3)), Some(("post-eviction", 0)));
     assert_eq!(pool.evictions - ev0, 2, "only the accounting pass evicted");
     assert!(pool.snapshot(b_tail).is_some() && pool.snapshot(a_mid).is_some());
-}
-
-// ---- leg PFX6: a prompt-end tail that cannot fit keeps the lane's own ancestor tail ---------------------------------
-
-/// The fix4 hardware run at 22:04:37: agent A's tail and agent B's turn-1 tail (its ancestor) pooled with small mids, two
-/// active lanes, and the head `margin_mib` MiB above (or below) what B's turn-2 tail needs beyond its charges.
-fn pfx6_pool(fwd: &TraceStub) -> (PrefixPool, u64, u64) {
-    let mut pool = PrefixPool::new(ASKED, MIN_KEEP);
-    let a_tail = pool.insert_id(&vec![42u32; TRACE_A_PROMPT], fwd.entry(TRACE_A_PROMPT, TRACE_TAIL, true)).unwrap();
-    let b_tail = pool.insert_id(&vec![9u32; 304_356], fwd.entry(304_356, 273_800_704, true)).unwrap();
-    for i in 0..12u32 {
-        assert!(pool.insert(&vec![100 + i; 20_108], fwd.entry(20_108, 18_097_152, false)));
-    }
-    assert_eq!(pool.bytes(), 774_683_904);
-    (pool, a_tail, b_tail)
-}
-
-fn pfx6_avail(margin: i64) -> u64 {
-    let pos = 304_377u64;
-    let charges = pos * 9 + 32 * mem::MIB + 2 * crate::copy_span::copy_index_bytes_per_lane() + pos * mem::HOST_COPY_BYTES_PER_TOKEN;
-    (TRACE_LINE as i64 + charges as i64 + margin) as u64
-}
-
-#[test]
-fn pfx6_refused_tail_keeps_its_ancestor_when_no_eviction_can_make_room() {
-    let _l = mem::SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // 25 MiB short before any eviction; the ancestor (273.8 MB) is the only state whose free returns memory, and it is
-    // not enough for the 277.75 MB tail. c8d968c..fix5c recycled the ancestor first and then refused: B kept nothing.
-    let mut fwd = TraceStub::new(pfx6_avail(-25 * mem::MIB as i64));
-    let (mut pool, a_tail, b_tail) = pfx6_pool(&fwd);
-    let ev0 = pool.evictions;
-
-    let turn2 = vec![9u32; 304_377];
-    assert!(take_snapshot(&mut fwd, &mut pool, 0, &turn2, &[], true, true, 2, &[]).unwrap().is_none());
-    assert_eq!(fwd.refused.last().map(|r| r.0), Some("live-budget"));
-    assert_eq!(pool.evictions, ev0, "nothing is spent on a tail that cannot fit");
-    assert!(pool.snapshot(b_tail).is_some(), "B keeps its turn-1 tail");
-    assert!(pool.snapshot(a_tail).is_some());
-    let turn3 = vec![9u32; 304_403];
-    assert_eq!(pool.lookup(&turn3).map(|x| x.1), Some(304_356), "B's turn 3 resumes from its turn-1 tail");
-}
-
-#[test]
-fn pfx6_tail_that_fits_after_recycling_its_ancestor_is_admitted() {
-    let _l = mem::SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // 10 MiB to spare once the ancestor's free returns: the dry-run lets the usual path run and the tail is admitted.
-    let mut fwd = TraceStub::new(pfx6_avail(10 * mem::MIB as i64));
-    let (mut pool, a_tail, b_tail) = pfx6_pool(&fwd);
-
-    let turn2 = vec![9u32; 304_377];
-    assert!(take_snapshot(&mut fwd, &mut pool, 0, &turn2, &[], true, true, 2, &[]).unwrap().is_some(), "{:?}", fwd.refused);
-    assert!(fwd.refused.is_empty(), "{:?}", fwd.refused);
-    assert!(pool.snapshot(b_tail).is_none(), "the ancestor was recycled for its extension");
-    assert!(pool.snapshot(a_tail).is_some(), "the other agent's tail survives");
-    assert_eq!(pool.lookup(&vec![9u32; 304_403]).map(|x| x.1), Some(304_377));
 }

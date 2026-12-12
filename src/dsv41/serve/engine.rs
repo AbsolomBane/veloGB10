@@ -602,20 +602,6 @@ fn take_snapshot(
         fwd.snapshot_refused("live-budget", est, live, live, is_tail);
         return Ok(None);
     }
-    // Leg PFX6: a prompt-end tail must not spend the lane's own fallback (the ancestor tail the accounting pass recycles)
-    // when not even every eviction could make the live check pass: refuse first and keep the fallback. `lb` is the pool's
-    // bytes plus the real free memory beyond every charge; without the pool's credit it is what the post-eviction check
-    // will see before the frees return. Skipped when the pool's byte budget, not memory, binds (`lb >= pool.budget()`).
-    if let (true, Some(lb)) = (is_tail, live_budget) {
-        let live_now = lb as i128 - pool.bytes() as i128;
-        let need = i128::from(est);
-        let best = live_now + i128::from(pool.reclaimable_for_tail(tokens, spans, protect));
-        // a state the pool already covers is a skip (`Prepare::Duplicate` below), not a refusal
-        if lb < pool.budget() && live_now < need && best < need && !pool.covers_state(tokens, spans, is_tail, is_full) {
-            fwd.snapshot_refused("live-budget", est, lb, live_now.max(0) as u64, is_tail);
-            return Ok(None);
-        }
-    }
     let budget = live_budget.map_or(pool.budget(), |live| live.min(pool.budget()));
     let (ev0, len0) = (pool.evictions, pool.len());
     match pool.prepare_insert_vl(tokens, spans, est, is_tail, is_full, prioritize_tail, budget, protect) {
