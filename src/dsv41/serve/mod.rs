@@ -113,6 +113,7 @@ pub fn setup(args: &[String], model_dir: &str, tok: &QwenTokenizer, cfg: &Dsv41C
     let model_name = crate::server::resolve_model_name(arg("--model-name").as_deref(), arg("--served-model-name").as_deref(), model_dir);
     let prefix_on = prefix_cache_on(arg("--prefix-cache").as_deref());
     let pool_gb = opt_ranged("prefix-pool-gb", 32);
+    let world = tp_world(args).unwrap_or(1);
     let reasoning_end = crate::think_budget::reasoning_cfg().end_str.clone()
         .and_then(|s| tok.encode(&s, false).ok()).filter(|v| v.contains(&THINK_END_ID)).unwrap_or_else(|| vec![THINK_END_ID]);
     let settings = ServeSettings {
@@ -129,8 +130,8 @@ pub fn setup(args: &[String], model_dir: &str, tok: &QwenTokenizer, cfg: &Dsv41C
         image_token_id: cfg.image_token_id,
         vision_on: crate::dsv41::vision::vision_enabled(cfg),
         max_images: crate::dsv41::vision::max_images_from_registry(),
+        tok_reserve: world == 2 && prefix_on,
     };
-    let world = tp_world(args).unwrap_or(1);
     let default_chunk = if world >= 4 { 8192 } else { 2048 };
     let engine = EngineCfg {
         lanes, stop_ids, sink: SinkCfg::from_opts(),

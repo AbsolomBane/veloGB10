@@ -47,6 +47,19 @@ pub const RESERVE: u64 = 3 * GIB / 2;
 /// Entry.tokens (~4 B each), plus the sync's temporary full vector. The CopySpan index itself is bounded to the recent
 /// window and charged per active lane by `copy_index_bytes_per_lane`.
 pub const HOST_COPY_BYTES_PER_TOKEN: u64 = 16;
+/// Host bytes a large prompt's tokenization transient costs per token: tokenizers 0.19 `Encoding` keeps
+/// `tokens: Vec<String>` (a 24 B header plus a heap string per token), ids / type ids / offsets / masks and the
+/// BPE merge scratch. Measured on the head: ~0.5 GB for ~1.05M tokens (470-600 B/token).
+pub const TOK_TRANSIENT_PER_TOKEN: u64 = 640;
+/// Text bytes per token the reservation estimate assumes, as `text_bytes * 2 / 9` (the fix2 extra phase's
+/// ~4.7 MB texts tokenized to ~1.04-1.07M tokens).
+pub const TOK_TEXT_BYTES_PER_TOKEN: u64 = 9;
+/// Prompts below this estimated token count tokenize without a reservation (small requests never wait).
+pub const TOK_RESERVE_MIN_TOKENS: u64 = 256 * 1024;
+/// A CUDA graph instantiation's device bytes (measured 12-30 MB per capture in the fix2 multi-lane run).
+pub const GRAPH_CAPTURE_EST: u64 = 24 * MIB;
+/// The head keeps this much above the line when it evicts for a multi-lane graph growth (hysteresis).
+pub const EVICT_MARGIN: u64 = 64 * MIB;
 /// Snapshots at least this large trim the host heap and the pool's slack before allocating.
 const SNAP_TRIM_MIN: u64 = 64 * MIB;
 /// Charge factor for a snapshot allocation, in milli-units: measured 1.02x steady-state and 1.61x worst case.
@@ -211,6 +224,62 @@ pub fn trim(dev: &cudarc::driver::CudaDevice) {
 /// preparation of a big context is dropped after the capture; its heap would otherwise stay resident until the next
 /// 1 Hz upkeep trim.
 pub fn host_trim() { crate::uma_mem::trim_host(); }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// the head's pending host transients (tokenization) and the multi-lane graph reserve
+// ---------------------------------------------------------------------------------------------------------------------
+
+static PENDING_TRANSIENT: AtomicU64 = AtomicU64::new(0);
+static RESERVE_BYTES: AtomicU64 = AtomicU64::new(RESERVE);
+static ACTIVE_LANES: AtomicU64 = AtomicU64::new(0);
+
+/// The tokenization transient the HTTP side has reserved but not yet allocated (head only).
+pub fn transient_pending() -> u64 { PENDING_TRANSIENT.load(Relaxed) }
+
+/// The reserve the governor currently keeps above the floor (published for the HTTP wait).
+pub fn reserve_bytes() -> u64 { RESERVE_BYTES.load(Relaxed) }
+
+/// Publish the governor's reserve so the HTTP side can wait for the same line the governor uses.
+pub fn publish_reserve(bytes: u64) { RESERVE_BYTES.store(bytes, Relaxed); }
+
+/// The engine's active lane count (0 while idle); the governor reserves graph growth for multi-lane calls.
+pub fn set_active_lanes(n: usize) { ACTIVE_LANES.store(n as u64, Relaxed); }
+pub fn active_lanes() -> usize { ACTIVE_LANES.load(Relaxed) as usize }
+
+/// A pending host transient: add on creation, subtract and return the heap pages on drop.
+pub struct TransientGuard { bytes: u64 }
+
+impl TransientGuard {
+    pub fn begin(bytes: u64) -> Self {
+        PENDING_TRANSIENT.fetch_add(bytes, Relaxed);
+        TransientGuard { bytes }
+    }
+}
+
+impl Drop for TransientGuard {
+    fn drop(&mut self) {
+        PENDING_TRANSIENT.fetch_sub(self.bytes, Relaxed);
+        host_trim();
+    }
+}
+
+/// Reserve a large prompt's tokenization transient before the encode. The estimate is conservative (640 B per
+/// token, text bytes / 4.5); the caller waits at most 2 s for the governor to bring MemAvailable above
+/// floor + reserve + pending, then proceeds even if the engine is busy (never deadlocks).
+pub fn reserve_tokenization(text_bytes: usize) -> Option<TransientGuard> {
+    let est_tokens = (text_bytes as u64).saturating_mul(2) / TOK_TEXT_BYTES_PER_TOKEN;
+    if est_tokens < TOK_RESERVE_MIN_TOKENS { return None; }
+    let bytes = est_tokens.saturating_mul(TOK_TRANSIENT_PER_TOKEN);
+    let g = TransientGuard::begin(bytes);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let Some(a) = avail() else { break };
+        let need = floor().saturating_add(reserve_bytes()).saturating_add(bytes);
+        if a >= need || Instant::now() >= deadline { break; }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Some(g)
+}
 
 // ---------------------------------------------------------------------------------------------------------------------
 // the ledger
@@ -406,13 +475,13 @@ pub fn set_node_sample(rank: usize, word: u32, seq: u64) {
 pub fn next_probe_seq() -> u64 { PROBE_SEQ.fetch_add(1, Relaxed) + 1 }
 
 /// The head's governor: samples MemAvailable at most every `every` and returns the pool's allowance.
-pub struct Governor { pub floor: u64, pub reserve: u64, pub max: u64, reserve_snap: bool, world: usize, kv_pool_guard: bool, every: Duration, last: Option<Instant>, pub last_allowance: Option<u64>, trimmed: Option<Instant>, warned: Option<Instant> }
+pub struct Governor { pub floor: u64, pub reserve: u64, pub max: u64, reserve_snap: bool, world: usize, kv_pool_guard: bool, graphs_on: bool, active_lanes: usize, pending: u64, every: Duration, last: Option<Instant>, pub last_allowance: Option<u64>, trimmed: Option<Instant>, warned: Option<Instant> }
 
 impl Governor {
     /// `max` = the pool's asked budget; `snap_max` = one prefix state of the longest context.
     pub fn new(max: u64, snap_max: u64, reserve_snap: bool) -> Governor {
         let reserve = if reserve_snap { RESERVE + snap_max } else { RESERVE };
-        Governor { floor: floor(), reserve, max, reserve_snap, world: 1, kv_pool_guard: false, every: Duration::from_millis(250), last: None, last_allowance: None, trimmed: None, warned: None }
+        Governor { floor: floor(), reserve, max, reserve_snap, world: 1, kv_pool_guard: false, graphs_on: false, active_lanes: 0, pending: 0, every: Duration::from_millis(250), last: None, last_allowance: None, trimmed: None, warned: None }
     }
 
     /// The TP world size: the allowance follows the tightest rank, not only the head.
@@ -420,7 +489,24 @@ impl Governor {
 
     pub(crate) fn set_kv_pool_guard(&mut self, enabled: bool) { self.kv_pool_guard = enabled; }
 
+    /// Whether this rank captures CUDA graphs (the multi-lane graph reserve only applies then).
+    pub(crate) fn set_graphs_on(&mut self, on: bool) { self.graphs_on = on; }
+
     pub(super) fn reserve_bytes(&self) -> u64 { self.reserve }
+
+    /// Extra headroom the governor keeps above the line: a pending tokenization transient, and (multi-lane pooled
+    /// TP2 only) the expected graph-capture growth plus a hysteresis margin so captures between 250 ms polls stay
+    /// above the line. TP1 and single-lane runs keep the exact c45e400 setpoint.
+    fn head_extra(&self) -> u64 {
+        let mut e = self.pending;
+        if self.kv_pool_guard && self.world == 2 && self.active_lanes > 1 {
+            if self.graphs_on {
+                e = e.saturating_add(GRAPH_CAPTURE_EST.saturating_mul(self.active_lanes as u64));
+            }
+            e = e.saturating_add(EVICT_MARGIN);
+        }
+        e
+    }
 
     /// Whether the 250 ms sample is due (the caller sends one memory probe before polling).
     pub fn sample_due(&self) -> bool { self.last.map_or(true, |t| t.elapsed() >= self.every) }
@@ -442,14 +528,15 @@ impl Governor {
         }).collect()
     }
 
-    /// Strict headroom can be negative, and becomes unknown if any rank stopped reporting.
-    fn tightest_free(&mut self, head_avail: u64, nodes: &[Option<(u64, u64)>]) -> Option<i128> {
+    /// Strict headroom can be negative, and becomes unknown if any rank stopped reporting. `head_extra` is charged
+    /// against the head only (the tokenization transient and graph captures are head-side).
+    fn tightest_free(&mut self, head_avail: u64, nodes: &[Option<(u64, u64)>], head_extra: u64) -> Option<i128> {
         let strict = self.kv_pool_guard;
         if strict && head_avail == 0 { return None; }
         let headroom = |available: u64, floor: u64| {
             if strict { available as i128 - floor as i128 } else { available.saturating_sub(floor) as i128 }
         };
-        let head = headroom(head_avail, self.floor);
+        let head = headroom(head_avail, self.floor) - head_extra as i128;
         let mut free = head;
         for n in nodes {
             match n {
@@ -477,7 +564,8 @@ impl Governor {
     pub fn limits_pool(&self) -> bool { self.kv_pool_guard || self.floor > 0 || !self.reserve_snap }
 
     fn allowance(&mut self, pool_bytes: u64, available: u64, nodes: &[Option<(u64, u64)>], reserve: u64) -> u64 {
-        self.tightest_free(available, nodes)
+        let extra = self.head_extra();
+        self.tightest_free(available, nodes, extra)
             .map_or(0, |free| pool_allowance_headroom(pool_bytes, free, reserve, self.max))
     }
 
@@ -497,8 +585,11 @@ impl Governor {
                        mut read: impl FnMut() -> Option<u64>, reclaim: Option<impl FnOnce()>) -> Option<u64> {
         if tail_bytes.is_none() && self.last.is_some_and(|t| t.elapsed() < self.every) { return None; }
         self.last = Some(Instant::now());
+        self.pending = transient_pending();
+        self.active_lanes = active_lanes();
         let mut a = if self.kv_pool_guard { read().unwrap_or(0) } else { read()? };
         let reserve = self.reserve_bytes();
+        publish_reserve(reserve);
         let mut al = if self.limits_pool() { self.allowance(pool_bytes, a, nodes, reserve) } else { self.max };
         let need = pool_bytes.max(tail_bytes.unwrap_or(0)).min(self.max);
         if let Some(reclaim) = reclaim {
@@ -524,6 +615,9 @@ impl Governor {
     pub(crate) fn snapshot_budget(&mut self, pool_bytes: u64, pos: usize, bytes: u64, lanes: usize,
                                  ratio_milli: u64, mut read: impl FnMut() -> Option<u64>, reclaim: impl FnOnce()) -> Option<u64> {
         if self.reserve_snap && !self.kv_pool_guard { return None; }
+        self.pending = transient_pending();
+        self.active_lanes = active_lanes();
+        publish_reserve(self.reserve_bytes());
         let Some(mut free) = read() else { return Some(0); };
         let mut reclaim = Some(reclaim);
         if bytes >= SNAP_TRIM_MIN {
@@ -634,6 +728,7 @@ mod tests {
 
     #[test]
     fn tp2_prefix_governor_trims_before_evicting_a_long_tail() {
+        let _g = SNAP_TEST_LOCK.lock().unwrap();
         let cfg = cfg();
         let tail = snap_bytes(&cfg, 969_774) + 3_932_160;
         let mut g = Governor::new(6 * GIB, snap_bytes(&cfg, 1_048_576), true);
@@ -656,6 +751,7 @@ mod tests {
 
     #[test]
     fn node_mem_allowance_follows_the_tightest_rank() {
+        let _g = SNAP_TEST_LOCK.lock().unwrap();
         let cfg = cfg();
         let mut g = Governor::new(16 * GIB, snap_bytes(&cfg, 1_048_576), true);
         g.set_world(2);
@@ -669,6 +765,7 @@ mod tests {
 
     #[test]
     fn node_mem_missing_sample_falls_back_to_head_only() {
+        let _g = SNAP_TEST_LOCK.lock().unwrap();
         let cfg = cfg();
         let mut g = Governor::new(16 * GIB, snap_bytes(&cfg, 1_048_576), true);
         g.set_world(2);
@@ -681,6 +778,7 @@ mod tests {
     #[test]
     fn node_mem_stale_sample_falls_back_to_head_only() {
         // node_samples() maps a stale stamp to None; the policy is the same as a missing sample.
+        let _g = SNAP_TEST_LOCK.lock().unwrap();
         let cfg = cfg();
         let mut g = Governor::new(16 * GIB, snap_bytes(&cfg, 1_048_576), true);
         g.set_world(2);
@@ -692,6 +790,7 @@ mod tests {
 
     #[test]
     fn tp2_opt_in_reserve_is_unchanged_with_node_samples() {
+        let _g = SNAP_TEST_LOCK.lock().unwrap();
         let cfg = cfg();
         let mut g = Governor::new(6 * GIB, snap_bytes(&cfg, 1_048_576), false);
         g.set_world(2);
@@ -703,6 +802,7 @@ mod tests {
 
     #[test]
     fn node_mem_never_increases_the_head_only_allowance() {
+        let _g = SNAP_TEST_LOCK.lock().unwrap();
         let cfg = cfg();
         let mut g = Governor::new(16 * GIB, snap_bytes(&cfg, 1_048_576), true);
         g.set_world(3);
@@ -741,6 +841,7 @@ mod tests {
 
     #[test]
     fn shared_kv_prefix_allowance_uses_tightest_rank_after_physical_commit() {
+        let _g = SNAP_TEST_LOCK.lock().unwrap();
         let mut g = Governor::new(6 * GIB, 0, true);
         let floor = 3_500_000_000;
         g.floor = floor;
@@ -836,5 +937,76 @@ mod tests {
         let expect = pool_allowance_headroom(pool, (head - g.floor) as i128,
                                              g.reserve + host + pos as u64 * 9 + 32 * MIB, g.max);
         assert_eq!(b, expect, "the host reserve is charged against the tightest rank");
+    }
+
+    #[test]
+    fn tp2_head_transient_is_charged_before_the_pool() {
+        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        let mut g = Governor::new(6 * GIB, 0, false);
+        g.floor = 3_500_000_000;
+        g.set_world(2);
+        g.set_kv_pool_guard(true);
+        let pending = TransientGuard::begin(600 * MIB);
+        let pool = 866_000_000u64;
+        let head = g.floor + RESERVE + 500 * MIB;
+        let a = g.poll_with_nodes(pool, None, &[], || Some(head), None::<fn()>).unwrap();
+        assert_eq!(a, pool_allowance(pool, head, g.floor, g.reserve + 600 * MIB, g.max));
+        assert!(a < pool, "the pending tokenization transient must force an eviction: {a} vs {pool}");
+        drop(pending);
+    }
+
+    #[test]
+    fn tp2_multi_lane_graph_growth_is_reserved() {
+        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        let mut g = Governor::new(6 * GIB, 0, false);
+        g.floor = 3_500_000_000;
+        g.set_world(2);
+        g.set_kv_pool_guard(true);
+        g.set_graphs_on(true);
+        set_active_lanes(4);
+        let pool = 866_000_000u64;
+        let head = g.floor + RESERVE + 400 * MIB;
+        let a = g.poll_with_nodes(pool, None, &[], || Some(head), None::<fn()>).unwrap();
+        let extra = GRAPH_CAPTURE_EST * 4 + EVICT_MARGIN;
+        assert_eq!(a, pool_allowance(pool, head, g.floor, g.reserve + extra, g.max));
+        assert!(a > pool, "the graph reserve still leaves the pool room: {a} vs {pool}");
+        set_active_lanes(0);
+    }
+
+    #[test]
+    fn tp1_and_single_lane_keep_the_exact_setpoint() {
+        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        let mut g = Governor::new(6 * GIB, 0, false);
+        g.floor = 3_500_000_000;
+        g.set_world(2);
+        g.set_kv_pool_guard(true);
+        g.set_graphs_on(true);
+        set_active_lanes(1);
+        let pool = 866_000_000u64;
+        let head = g.floor + RESERVE + 400 * MIB;
+        let a = g.poll_with_nodes(pool, None, &[], || Some(head), None::<fn()>).unwrap();
+        assert_eq!(a, pool_allowance(pool, head, g.floor, g.reserve, g.max));
+        g.set_world(1);
+        set_active_lanes(4);
+        g.last = None;
+        let a = g.poll_with_nodes(pool, None, &[], || Some(head), None::<fn()>).unwrap();
+        assert_eq!(a, pool_allowance(pool, head, g.floor, g.reserve, g.max));
+        set_active_lanes(0);
+    }
+
+    #[test]
+    fn tokenization_reservation_is_skipped_for_small_texts() {
+        assert!(reserve_tokenization(64 * 1024).is_none());
+        assert!(reserve_tokenization(1 << 20).is_none());
+    }
+
+    #[test]
+    fn tokenization_guard_counts_and_releases() {
+        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        let before = transient_pending();
+        let g = TransientGuard::begin(123 * MIB);
+        assert_eq!(transient_pending(), before + 123 * MIB);
+        drop(g);
+        assert_eq!(transient_pending(), before);
     }
 }

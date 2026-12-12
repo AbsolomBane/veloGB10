@@ -1517,13 +1517,15 @@ impl<'a, 'b> TpForward<'a, 'b> {
         let g = self.gov.get_or_insert_with(|| super::mem::Governor::new(budget, snap_max, self.reserve_snap));
         g.set_world(self.s.m.world);
         g.set_kv_pool_guard(pooled);
+        g.set_graphs_on(self.s.m.graphs.is_some());
         let free = super::mem::avail()?;
         if !g.limits_pool() { return None; }
         let reserve_bytes = g.reserve_bytes();
+        super::mem::publish_reserve(reserve_bytes);
         let a = super::mem::pool_allowance(0, free, g.floor, reserve_bytes, budget);
         if a >= budget { return None; }
         let gb = |b: u64| b as f64 / 1e9;
-        let reserve = if pooled { "1.5 GiB reserve and 256 MiB for pooled transient allocations" }
+        let reserve = if pooled { "1.5 GiB reserve plus the head's pending tokenization and multi-lane graph reserves" }
                       else if self.reserve_snap { "one 1.5 GB reserve + one state of the longest context" }
                       else { "1.5 GiB reserve with live headroom checks before snapshot copies" };
         Some(format!("prefix pool: {:.1} GB of the asked {:.1} GB for now: this box has {:.1} GB free, and the pool keeps {:.1} GB above the {:.1} GB memory-watchdog floor ({reserve}); it grows as memory frees up and gives states back before the floor (velogb10_dsv41_mem_*)",
@@ -1661,6 +1663,7 @@ impl Forward for TpForward<'_, '_> {
         });
         g.set_world(self.s.m.world);
         g.set_kv_pool_guard(pooled);
+        g.set_graphs_on(self.s.m.graphs.is_some());
         g.max = budget;
         let s = &mut self.s;
         // A failed initial MemAvailable read must not open the full pool while the watchdog is enabled.
@@ -1684,6 +1687,7 @@ impl Forward for TpForward<'_, '_> {
         // Both the pre-eviction estimate and the final check need a fresh node sample.
         if pooled && self.op(Op::MemProbe, None).is_err() { return Some(0); }
         let Some(g) = self.gov.as_mut() else { return Some(0); };
+        g.set_graphs_on(self.s.m.graphs.is_some());
         let s = &mut self.s;
         g.snapshot_budget(pool_bytes, pos, bytes, lanes, super::mem::snap_cost_milli(), super::mem::avail,
                           || s.upkeep(Some(std::time::Duration::ZERO)))

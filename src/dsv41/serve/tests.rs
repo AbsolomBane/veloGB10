@@ -89,6 +89,7 @@ async fn start(tok: &Arc<QwenTokenizer>, script: Script, k: Knobs) -> Srv {
         image_token_id: 129_264,
         vision_on: true,
         max_images: 4,
+        tok_reserve: false,
     };
     let app = Arc::new(App {
         settings, tok: tok.clone(), engine: handle, max_model_len: 8192, created: 1,

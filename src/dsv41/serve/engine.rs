@@ -203,7 +203,7 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
     let mut pfx_pub = PoolPublished::default();
     let pool_budget = cfg.prefix.map_or(0, |p| p.0);
     fwd.want_sink(cfg.sink.enabled);
-    if let Some(p) = pool.as_mut() { govern(&mut *fwd, p, pool_budget); m::set(&m::PFX_BUDGET, p.budget()); }
+    if let Some(p) = pool.as_mut() { govern(&mut *fwd, p, pool_budget, 0); m::set(&m::PFX_BUDGET, p.budget()); }
     let max_seq = fwd.max_seq_len();
     let ba = batch_admit_mode();
     let kv_pool = fwd.kv_pool_enabled();
@@ -218,7 +218,7 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
                 Ok(j) => queue.push_back((j, std::time::Instant::now())),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     m::set(&m::ACTIVE, 0);
-                    if let Some(p) = pool.as_mut() { govern(&mut *fwd, p, pool_budget); publish(p, &mut pfx_pub); }
+                    if let Some(p) = pool.as_mut() { govern(&mut *fwd, p, pool_budget, 0); publish(p, &mut pfx_pub); }
                     publish_kv(&*fwd, &lanes);
                     if let Err(e) = fwd.idle() { eprintln!("dsv41: the forward's idle call failed: {e:#}"); }
                     if fwd.fatal() { break 'outer; }
@@ -248,7 +248,7 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
             }
         }
         // leg MEM1: the prefix pool follows the box's free memory (it gives states back before the memory watchdog's floor)
-        if let Some(p) = pool.as_mut() { govern(&mut *fwd, p, pool_budget); }
+        if let Some(p) = pool.as_mut() { govern(&mut *fwd, p, pool_budget, lanes.iter().filter(|l| l.is_some()).count()); }
 
         // ---- admission ----
         let mut admission_waits_for_kv = false;
@@ -521,7 +521,8 @@ fn prepare_kv_round(
 
 /// Leg MEM1 / PFX2: the pool's budget from the forward's allowance (the box's free memory above the floor + reserve);
 /// any evicted device snapshots are freed and trimmed immediately so `MemAvailable` recovers before the next poll.
-fn govern(fwd: &mut dyn Forward, p: &mut PrefixPool, budget: u64) {
+fn govern(fwd: &mut dyn Forward, p: &mut PrefixPool, budget: u64, active: usize) {
+    crate::dsv41::tp::mem::set_active_lanes(active);
     govern_with(fwd, p, budget, crate::prefix_pool::uma_pressure_deficit_live);
 }
 
