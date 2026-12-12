@@ -634,8 +634,10 @@ fn take_snapshot(
         }
         let mut rounds = 0usize;
         while live < est {
-            // a dead forward reads 0 free bytes: stop instead of evicting on a reading that means nothing
-            if fwd.fatal() || rounds >= LIVE_EVICT_ROUNDS || pool.evict_for_live(est - live, protect).is_none() {
+            // a dead forward, an unreadable or missing sample all read 0 free bytes: stop instead of evicting on a
+            // reading that means nothing (leg PFX5)
+            if fwd.fatal() || !fwd.live_reading_known() || rounds >= LIVE_EVICT_ROUNDS
+                || pool.evict_for_live(est - live, protect).is_none() {
                 fwd.snapshot_refused("post-eviction", est, budget, live, is_tail);
                 return Ok(None);
             }

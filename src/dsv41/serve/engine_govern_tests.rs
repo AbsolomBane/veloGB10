@@ -451,9 +451,13 @@ struct TraceStub {
     node: Option<u64>,
     node_pending: Vec<u64>,
     peer_trims: usize,
-    /// Leg PFX5: the forward dies at this flush (a failed op): from then on the live check reads 0.
-    die_at_flush: Option<usize>,
+    /// Leg PFX5: the memory probe with this number fails (the forward dies and reads 0, as `TpForward` does), or reads
+    /// an unknown sample (a live forward, 0 bytes, `live_reading_known() == false`).
+    probes: usize,
+    die_at_probe: Option<usize>,
+    unknown_at_probe: Option<usize>,
     dead: bool,
+    unknown: bool,
 }
 
 impl TraceStub {
@@ -462,7 +466,8 @@ impl TraceStub {
         governor.floor = TRACE_FLOOR;
         governor.set_kv_pool_guard(true);
         Self { avail, free_q: Arc::default(), governor, captured: Vec::new(), flushes: 0, refused: Vec::new(),
-               node: None, node_pending: Vec::new(), peer_trims: 0, die_at_flush: None, dead: false }
+               node: None, node_pending: Vec::new(), peer_trims: 0, probes: 0, die_at_probe: None, unknown_at_probe: None,
+               dead: false, unknown: false }
     }
     fn with_node(mut self, avail: u64) -> Self { self.node = Some(avail); self }
     fn entry(&self, pos: usize, bytes: u64, tail: bool) -> Snapshot {
@@ -500,6 +505,10 @@ impl Forward for TraceStub {
     }
     fn prefix_snapshot_budget(&mut self, pool_bytes: u64, pos: usize, bytes: u64, lanes: usize) -> Option<u64> {
         if self.dead { return Some(0); }   // as `TpForward` reads a dead forward
+        self.probes += 1;
+        if self.die_at_probe == Some(self.probes) { self.dead = true; return Some(0); }
+        self.unknown = self.unknown_at_probe == Some(self.probes);
+        if self.unknown { return Some(0); }
         // the tightest rank sets the live check (the node, when modelled and lower)
         let available = self.node.map_or(self.avail, |n| n.min(self.avail));
         self.governor.snapshot_budget(pool_bytes, pos, bytes, lanes, 1000, || Some(available), || {})
@@ -511,7 +520,6 @@ impl Forward for TraceStub {
             if b >= super::super::prefix::LIVE_FREE_SEGMENT { self.avail += b; }
             if self.node.is_some() { self.node_pending.push(b); }
         }
-        if self.die_at_flush == Some(self.flushes) { self.dead = true; }
         Ok(())
     }
     fn trim_peers(&mut self) -> anyhow::Result<()> {
@@ -524,6 +532,7 @@ impl Forward for TraceStub {
         Ok(())
     }
     fn fatal(&self) -> bool { self.dead }
+    fn live_reading_known(&self) -> bool { !self.dead && !self.unknown && !self.governor.reading_unknown() }
     fn snapshot_refused(&mut self, reason: &'static str, est: u64, budget: u64, live: u64, is_tail: bool) {
         self.refused.push((reason, est, budget, live, is_tail));
     }
@@ -562,6 +571,7 @@ fn trace_pool(fwd: &TraceStub) -> (PrefixPool, u64, u64) {
 
 #[test]
 fn tp2_prompt_end_tail_survives_frees_that_return_nothing() {
+    let _l = mem::SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut fwd = TraceStub::new(TRACE_AVAIL);
     let (mut pool, a_mid, b_tail) = trace_pool(&fwd);
     let prompt = vec![42u32; TRACE_A_PROMPT];
@@ -582,6 +592,7 @@ fn tp2_prompt_end_tail_survives_frees_that_return_nothing() {
 
 #[test]
 fn refused_tail_reports_its_reason_and_numbers() {
+    let _l = mem::SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut fwd = TraceStub::new(TRACE_AVAIL);
     let mut pool = PrefixPool::new(ASKED, MIN_KEEP);
     let a_mid = pool.insert_id(&vec![42u32; 32_768], fwd.entry(32_768, 32_086_016, false)).unwrap();
@@ -603,6 +614,7 @@ fn refused_tail_reports_its_reason_and_numbers() {
 
 #[test]
 fn duplicate_tail_is_reported_not_captured() {
+    let _l = mem::SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut fwd = TraceStub::new(TRACE_AVAIL_ROOM);
     let mut pool = PrefixPool::new(ASKED, MIN_KEEP);
     let prompt = vec![42u32; TRACE_A_PROMPT];
@@ -615,6 +627,7 @@ fn duplicate_tail_is_reported_not_captured() {
 
 #[test]
 fn short_prompt_reports_min_pos() {
+    let _l = mem::SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut fwd = TraceStub::new(TRACE_AVAIL);
     let mut pool = PrefixPool::new(ASKED, MIN_KEEP);
     assert!(take_snapshot(&mut fwd, &mut pool, 0, &vec![42u32; 100], &[], false, true, 1, &[]).unwrap().is_none());
@@ -624,6 +637,7 @@ fn short_prompt_reports_min_pos() {
 
 #[test]
 fn non_tail_snapshot_failing_the_live_check_is_refused_without_the_retry() {
+    let _l = mem::SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut fwd = TraceStub::new(TRACE_AVAIL);
     let (mut pool, _a_mid, b_tail) = trace_pool(&fwd);
     // A non-tail state at B's end position: the accounting pass makes room, the live check fails, and
@@ -641,6 +655,7 @@ fn non_tail_snapshot_failing_the_live_check_is_refused_without_the_retry() {
 
 #[test]
 fn tp2_node_limited_retry_trims_the_peers_before_each_recheck() {
+    let _l = mem::SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Sol's review of fix4: the head trims after its frees, a TP node at most once a second. When the node is the
     // tightest rank, a retry that does not make the peers trim reads the same node memory every round and runs out of
     // victims. Here the head has room and the node sits at the trace's +354 MB; node frees return only on `trim_peers`.
@@ -660,15 +675,34 @@ fn tp2_node_limited_retry_trims_the_peers_before_each_recheck() {
 
 #[test]
 fn retry_stops_on_a_dead_forward() {
-    // A failed op makes the TP forward dead, and a dead forward reads 0 free bytes: the retry must stop instead of
-    // evicting states on that reading.
+    // A failed probe makes the TP forward dead, and a dead forward reads 0 free bytes: the retry must stop instead of
+    // evicting states on that reading. Probe 1 is the estimate, probe 2 the post-eviction check.
+    let _l = mem::SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut fwd = TraceStub::new(TRACE_AVAIL);
-    fwd.die_at_flush = Some(1);
+    fwd.die_at_probe = Some(2);
     let (mut pool, a_mid, b_tail) = trace_pool(&fwd);
     let prompt = vec![42u32; TRACE_A_PROMPT];
     let ev0 = pool.evictions;
 
     assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1, &[a_mid]).unwrap().is_none());
+    assert_eq!(fwd.refused.last().map(|r| (r.0, r.3)), Some(("post-eviction", 0)));
+    assert_eq!(pool.evictions - ev0, 2, "only the accounting pass evicted");
+    assert!(pool.snapshot(b_tail).is_some() && pool.snapshot(a_mid).is_some());
+}
+
+#[test]
+fn retry_stops_on_an_unknown_reading() {
+    // Sol's review of fix5: a live forward can read an unavailable node sample; the strict governor answers 0 for it,
+    // which is "unknown", not "no room". The retry must refuse without evicting on it.
+    let _l = mem::SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut fwd = TraceStub::new(TRACE_AVAIL);
+    fwd.unknown_at_probe = Some(2);
+    let (mut pool, a_mid, b_tail) = trace_pool(&fwd);
+    let prompt = vec![42u32; TRACE_A_PROMPT];
+    let ev0 = pool.evictions;
+
+    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1, &[a_mid]).unwrap().is_none());
+    assert!(!fwd.dead, "the forward is alive");
     assert_eq!(fwd.refused.last().map(|r| (r.0, r.3)), Some(("post-eviction", 0)));
     assert_eq!(pool.evictions - ev0, 2, "only the accounting pass evicted");
     assert!(pool.snapshot(b_tail).is_some() && pool.snapshot(a_mid).is_some());

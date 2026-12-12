@@ -543,13 +543,13 @@ pub fn set_node_sample(rank: usize, word: u32, seq: u64) {
 pub fn next_probe_seq() -> u64 { PROBE_SEQ.fetch_add(1, Relaxed) + 1 }
 
 /// The head's governor: samples MemAvailable at most every `every` and returns the pool's allowance.
-pub struct Governor { pub floor: u64, pub reserve: u64, pub max: u64, reserve_snap: bool, world: usize, kv_pool_guard: bool, graphs_on: bool, active_lanes: usize, pending: u64, every: Duration, last: Option<Instant>, pub last_allowance: Option<u64>, trimmed: Option<Instant>, warned: Option<Instant> }
+pub struct Governor { pub floor: u64, pub reserve: u64, pub max: u64, reserve_snap: bool, world: usize, kv_pool_guard: bool, graphs_on: bool, active_lanes: usize, pending: u64, every: Duration, last: Option<Instant>, pub last_allowance: Option<u64>, trimmed: Option<Instant>, warned: Option<Instant>, unknown: bool }
 
 impl Governor {
     /// `max` = the pool's asked budget; `snap_max` = one prefix state of the longest context.
     pub fn new(max: u64, snap_max: u64, reserve_snap: bool) -> Governor {
         let reserve = if reserve_snap { RESERVE + snap_max } else { RESERVE };
-        Governor { floor: floor(), reserve, max, reserve_snap, world: 1, kv_pool_guard: false, graphs_on: false, active_lanes: 0, pending: 0, every: Duration::from_millis(250), last: None, last_allowance: None, trimmed: None, warned: None }
+        Governor { floor: floor(), reserve, max, reserve_snap, world: 1, kv_pool_guard: false, graphs_on: false, active_lanes: 0, pending: 0, every: Duration::from_millis(250), last: None, last_allowance: None, trimmed: None, warned: None, unknown: false }
     }
 
     /// The TP world size: the allowance follows the tightest rank, not only the head.
@@ -633,9 +633,14 @@ impl Governor {
 
     fn allowance(&mut self, pool_bytes: u64, available: u64, nodes: &[Option<(u64, u64)>], reserve: u64) -> u64 {
         let extra = self.head_extra();
-        self.tightest_free(available, nodes, extra)
-            .map_or(0, |free| pool_allowance_headroom(pool_bytes, free, reserve, self.max))
+        let free = self.tightest_free(available, nodes, extra);
+        self.unknown = free.is_none();
+        free.map_or(0, |free| pool_allowance_headroom(pool_bytes, free, reserve, self.max))
     }
+
+    /// Leg PFX5: the last reading could not be taken (MemAvailable unreadable, or a node's sample missing or stale under
+    /// the pool guard): its 0 is "unknown", not "no room", and must not drive evictions.
+    pub fn reading_unknown(&self) -> bool { self.unknown }
 
     /// Reclaim allocator slack before committing to a cut. A tail that does not fit the last sample may
     /// request a fresh reading at the end of prefill. Both paths apply the same floor, reserve and cap.
@@ -686,7 +691,8 @@ impl Governor {
         self.pending = transient_pending();
         self.active_lanes = active_lanes();
         publish_reserve(self.reserve_bytes());
-        let Some(mut free) = read() else { return Some(0); };
+        self.unknown = false;
+        let Some(mut free) = read() else { self.unknown = true; return Some(0); };
         let mut reclaim = Some(reclaim);
         if bytes >= SNAP_TRIM_MIN {
             if let Some(after) = self.reclaim_and_read(free, || read(), reclaim.take().expect("one reclaim")) {
@@ -701,8 +707,16 @@ impl Governor {
         let extra = bytes.saturating_mul(ratio_milli.saturating_sub(1000)) / 1000;
         let budget = self.allowance(pool_bytes, free, &nodes, reserve).saturating_sub(extra);
         if budget >= bytes { return Some(budget); }
-        let after = reclaim.take().and_then(|r| self.reclaim_and_read(free, || read(), r));
-        Some(after.map_or(0, |a| self.allowance(pool_bytes, a, &nodes, reserve).saturating_sub(extra)))
+        match reclaim.take() {
+            // a small state: one reclaim on a miss; a failed re-read is an unknown reading
+            Some(r) => match self.reclaim_and_read(free, || read(), r) {
+                Some(a) => Some(self.allowance(pool_bytes, a, &nodes, reserve).saturating_sub(extra)),
+                None => { self.unknown = true; Some(0) }
+            },
+            // Leg PFX5: a large state already reclaimed above. The shortfall is real: report the budget, not 0, so the
+            // prompt-end tail retry sizes its victim by the true deficit.
+            None => Some(budget),
+        }
     }
 
     fn reclaim_and_read(&mut self, before: u64, read: impl FnOnce() -> Option<u64>,
@@ -748,6 +762,12 @@ pub fn append(o: &mut String) {
     ];
     for (n, t, h, v) in g { let _ = writeln!(o, "# HELP {n} {h}\n# TYPE {n} {t}\n{n} {v}"); }
 }
+
+/// Tests that drive a `Governor` read process-wide state (pending tokenization bytes, the active-lane count, the snapshot
+/// cost EWMA, node samples): they take this lock so a parallel test cannot change their inputs (the engine's trace tests
+/// take it too).
+#[cfg(test)]
+pub(crate) static SNAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -938,8 +958,6 @@ mod tests {
         assert!(!g.trim_due(false, Some(Duration::from_secs(120))));
     }
 
-    static SNAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn dsv41_mem1_note_snap_cost_adapts_to_the_measured_delta() {
         let _g = SNAP_TEST_LOCK.lock().unwrap();
@@ -1005,6 +1023,43 @@ mod tests {
         let expect = pool_allowance_headroom(pool, (head - g.floor) as i128,
                                              g.reserve + host + pos as u64 * 9 + 32 * MIB, g.max);
         assert_eq!(b, expect, "the host reserve is charged against the tightest rank");
+    }
+
+    #[test]
+    fn pfx5_snapshot_budget_marks_a_missing_node_sample_unknown() {
+        let _g = SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = Governor::new(6 * GIB, 0, false);
+        g.floor = 3_500_000_000;
+        g.set_world(2);
+        g.set_kv_pool_guard(true);
+        let _ = next_probe_seq();   // whatever node 1 reported earlier is now stale: its sample is missing
+        let head = g.floor + RESERVE + 2 * GIB;
+        assert_eq!(g.snapshot_budget(GIB, 0, 32 * MIB, 1, 1000, || Some(head), || {}), Some(0));
+        assert!(g.reading_unknown(), "a missing node sample is an unknown reading, not a full box");
+        let seq = next_probe_seq();
+        set_node_sample(1, pack_node_mem_kv(20_000_000_000, g.floor), seq);
+        assert!(g.snapshot_budget(GIB, 0, 32 * MIB, 1, 1000, || Some(head), || {}).unwrap() > 0);
+        assert!(!g.reading_unknown());
+        assert_eq!(g.snapshot_budget(GIB, 0, 32 * MIB, 1, 1000, || None, || {}), Some(0));
+        assert!(g.reading_unknown(), "an unreadable MemAvailable is unknown too");
+    }
+
+    #[test]
+    fn pfx5_snapshot_budget_reports_the_real_shortfall_of_a_large_state() {
+        // A large state (>= 64 MiB) reclaims before the first estimate; when it still does not fit, the budget is the
+        // real (short) value, not 0, so the tail retry can pick a victim that covers the true deficit.
+        let _g = SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = Governor::new(6 * GIB, 0, false);
+        g.floor = 3_500_000_000;
+        g.set_world(1);
+        g.set_kv_pool_guard(true);
+        let (bytes, pos, avail) = (283_717_376u64, 315_498usize, 5_465_001_984u64);
+        let b = g.snapshot_budget(0, pos, bytes, 1, 1000, || Some(avail), || {}).unwrap();
+        let host = copy_index_bytes_per_lane() + pos as u64 * HOST_COPY_BYTES_PER_TOKEN;
+        let expect = pool_allowance_headroom(0, (avail - g.floor) as i128, g.reserve + host + pos as u64 * 9 + 32 * MIB, g.max);
+        assert!(expect > 0 && expect < bytes, "the trace's case: a real, non-zero shortfall");
+        assert_eq!(b, expect);
+        assert!(!g.reading_unknown());
     }
 
     #[test]

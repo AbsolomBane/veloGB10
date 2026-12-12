@@ -1463,6 +1463,8 @@ pub struct TpForward<'a, 'b> {
     /// leg MEM1: the prefix pool's allowance from the box's free memory (created on the lane loop's first ask)
     gov: Option<super::mem::Governor>,
     reserve_snap: bool,
+    /// Leg PFX5: the next memory probe asks the nodes to trim first (`trim_peers`).
+    trim_next_probe: bool,
 }
 
 impl<'a, 'b> TpForward<'a, 'b> {
@@ -1473,7 +1475,7 @@ impl<'a, 'b> TpForward<'a, 'b> {
             || opt("dsv41-prefix-reserve-snap").as_deref() != Some("off");
         TpForward { s, vocab, max_seq, free_q: Arc::new(Mutex::new(Vec::new())), next_id: 1, dead: false, cfg_min_suffix: crate::dsv41::ced::schedule::MIN_KEEP,
                     pf_total: vec![None; n], pf_first: vec![true; n], pf_full_at: vec![None; n], pf_ahead: vec![Vec::new(); n],
-                    pf_vl: (0..n).map(|_| None).collect(), gov: None, reserve_snap }
+                    pf_vl: (0..n).map(|_| None).collect(), gov: None, reserve_snap, trim_next_probe: false }
     }
 
     /// Encode any uncached images (`img.end > cached`) on Rank 0's GPU and populate `vl_aligner` + `vl_row_ops`.
@@ -1544,6 +1546,12 @@ impl<'a, 'b> TpForward<'a, 'b> {
             if tight { self.s.upkeep(Some(std::time::Duration::ZERO)); }
         }
         Ok(n)
+    }
+
+    /// Leg NM1 / PFX5: one memory probe; it carries the trim `trim_peers` asked for.
+    fn mem_probe(&mut self) -> Result<Done> {
+        let trim = std::mem::take(&mut self.trim_next_probe);
+        self.op(Op::MemProbe { trim }, None)
     }
 
     /// Run an op; any error leaves the ranks in different states, so the forward is dead from then on.
@@ -1654,7 +1662,7 @@ impl Forward for TpForward<'_, '_> {
         // leg NM1: refresh every node's memory sample at the governor's 250 ms cadence before deciding.
         // While the nodes are parked there is no collective: keep them parked and fall back to the last sample.
         if !self.s.idle.parked() && self.gov.as_ref().map_or(true, |g| g.sample_due()) {
-            if let Err(e) = self.op(Op::MemProbe { trim: false }, None) {
+            if let Err(e) = self.mem_probe() {
                 crate::reprintln!("dsv41 prefix governor: the node memory probe failed: {e:#}");
                 return None;
             }
@@ -1674,7 +1682,7 @@ impl Forward for TpForward<'_, '_> {
 
     fn refresh_prefix_tail_allowance(&mut self, pool_bytes: u64, tail_bytes: u64) -> Option<u64> {
         if self.dead || !self.prioritizes_prefix_tail() { return None; }
-        if self.kv_pool_enabled() { self.op(Op::MemProbe { trim: false }, None).ok()?; }
+        if self.kv_pool_enabled() { self.mem_probe().ok()?; }
         let g = self.gov.as_mut()?;
         if tail_bytes > g.max { return None; }
         let s = &mut self.s;
@@ -1686,7 +1694,7 @@ impl Forward for TpForward<'_, '_> {
         if self.reserve_snap && !pooled { return None; }
         if self.dead { return Some(0); }
         // Both the pre-eviction estimate and the final check need a fresh node sample.
-        if pooled && self.op(Op::MemProbe { trim: false }, None).is_err() { return Some(0); }
+        if pooled && self.mem_probe().is_err() { return Some(0); }
         let Some(g) = self.gov.as_mut() else { return Some(0); };
         g.set_graphs_on(self.s.m.graphs.is_some());
         let s = &mut self.s;
@@ -1704,10 +1712,13 @@ impl Forward for TpForward<'_, '_> {
 
     fn trim_peers(&mut self) -> Result<()> {
         // Leg PFX5: the head trims in `flush_frees_inner`; a node trims on `Op::Free` at most once a second, so a pooled
-        // live check right after evictions could read a node that still holds the freed segments.
-        if self.dead || self.s.m.world < 2 || !self.kv_pool_enabled() { return Ok(()); }
-        self.op(Op::MemProbe { trim: true }, None).map(|_| ())
+        // live check right after evictions could read a node that still holds the freed segments. The next memory probe
+        // (the live check's own) carries the trim: one probe per re-check, as before.
+        if !self.dead && self.s.m.world >= 2 && self.kv_pool_enabled() { self.trim_next_probe = true; }
+        Ok(())
     }
+
+    fn live_reading_known(&self) -> bool { !self.dead && self.gov.as_ref().map_or(true, |g| !g.reading_unknown()) }
 
     fn snapshot_refused(&mut self, reason: &'static str, est: u64, budget: u64, live: u64, is_tail: bool) {
         m::snapshot_refused(reason);
