@@ -546,7 +546,8 @@ pub fn tokenize_text(tok: &QwenTokenizer, s: &str, reserve: bool) -> Result<Vec<
 }
 
 /// Tokenize one text, optionally reserving its estimated host transient with the head governor first. The
-/// reservation is only taken for large prompts (>= 256K estimated tokens); small requests never wait.
+/// reservation is only taken for prompts of >= 64K estimated tokens (`TOK_RESERVE_MIN_TOKENS`); a reserved request waits
+/// only while the box lacks the room.
 pub(crate) fn encode_text(tok: &QwenTokenizer, text: &str, add_special: bool, reserve: bool) -> Result<Vec<u32>, ApiError> {
     let _guard = if reserve { crate::dsv41::tp::mem::reserve_tokenization(text.len()) } else { None };
     tok.encode(text, add_special).map_err(|e| ApiError::bad(format!("tokenizer: {e:#}")))

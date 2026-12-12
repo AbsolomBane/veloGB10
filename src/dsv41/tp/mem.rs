@@ -54,8 +54,10 @@ pub const TOK_TRANSIENT_PER_TOKEN: u64 = 640;
 /// Text bytes per token the reservation estimate assumes, as `text_bytes * 2 / 9` (the fix2 extra phase's
 /// ~4.7 MB texts tokenized to ~1.04-1.07M tokens).
 pub const TOK_TEXT_BYTES_PER_TOKEN: u64 = 9;
-/// Prompts below this estimated token count tokenize without a reservation (small requests never wait).
-pub const TOK_RESERVE_MIN_TOKENS: u64 = 256 * 1024;
+/// Prompts below this estimated token count tokenize without a reservation. Leg PFX6: 64K, not 256K: in the fix4
+/// hardware run three agents' 160-188K-token turns tokenized together, none reserved, and the head crossed the line by
+/// 115 MB (host_anon +307 MB in 0.5 s). A reservation does not make a request wait while the box has room.
+pub const TOK_RESERVE_MIN_TOKENS: u64 = 64 * 1024;
 /// A CUDA graph instantiation's device bytes (measured 12-30 MB per capture in the fix2 multi-lane run).
 pub const GRAPH_CAPTURE_EST: u64 = 24 * MIB;
 /// The head keeps this much above the line when it evicts for a multi-lane graph growth (hysteresis).
@@ -819,7 +821,7 @@ mod tests {
 
     #[test]
     fn tp2_prefix_governor_trims_before_evicting_a_long_tail() {
-        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        let _g = SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = cfg();
         let tail = snap_bytes(&cfg, 969_774) + 3_932_160;
         let mut g = Governor::new(6 * GIB, snap_bytes(&cfg, 1_048_576), true);
@@ -842,7 +844,7 @@ mod tests {
 
     #[test]
     fn node_mem_allowance_follows_the_tightest_rank() {
-        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        let _g = SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = cfg();
         let mut g = Governor::new(16 * GIB, snap_bytes(&cfg, 1_048_576), true);
         g.set_world(2);
@@ -856,7 +858,7 @@ mod tests {
 
     #[test]
     fn node_mem_missing_sample_falls_back_to_head_only() {
-        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        let _g = SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = cfg();
         let mut g = Governor::new(16 * GIB, snap_bytes(&cfg, 1_048_576), true);
         g.set_world(2);
@@ -869,7 +871,7 @@ mod tests {
     #[test]
     fn node_mem_stale_sample_falls_back_to_head_only() {
         // node_samples() maps a stale stamp to None; the policy is the same as a missing sample.
-        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        let _g = SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = cfg();
         let mut g = Governor::new(16 * GIB, snap_bytes(&cfg, 1_048_576), true);
         g.set_world(2);
@@ -881,7 +883,7 @@ mod tests {
 
     #[test]
     fn tp2_opt_in_reserve_is_unchanged_with_node_samples() {
-        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        let _g = SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = cfg();
         let mut g = Governor::new(6 * GIB, snap_bytes(&cfg, 1_048_576), false);
         g.set_world(2);
@@ -893,7 +895,7 @@ mod tests {
 
     #[test]
     fn node_mem_never_increases_the_head_only_allowance() {
-        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        let _g = SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = cfg();
         let mut g = Governor::new(16 * GIB, snap_bytes(&cfg, 1_048_576), true);
         g.set_world(3);
@@ -932,7 +934,7 @@ mod tests {
 
     #[test]
     fn shared_kv_prefix_allowance_uses_tightest_rank_after_physical_commit() {
-        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        let _g = SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut g = Governor::new(6 * GIB, 0, true);
         let floor = 3_500_000_000;
         g.floor = floor;
@@ -963,7 +965,7 @@ mod tests {
 
     #[test]
     fn dsv41_mem1_note_snap_cost_adapts_to_the_measured_delta() {
-        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        let _g = SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         SNAP_COST_MILLI.store(1600, Relaxed);
         // the 12:51:54 outlier: 866,022,400 B request cost 1,392,066,560 B of MemAvailable (1.61x)
         note_snap_cost(866_022_400, 6_143_045_632, 4_750_979_072);
@@ -976,7 +978,7 @@ mod tests {
 
     #[test]
     fn dsv41_mem1_snapshot_budget_reserves_the_prompt_host_transient() {
-        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        let _g = SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut g = Governor::new(6 * GIB, 0, true);
         g.floor = 3_500_000_000;
         g.set_world(1);
@@ -992,7 +994,7 @@ mod tests {
 
     #[test]
     fn dsv41_mem1_snapshot_budget_trims_before_a_large_snapshot() {
-        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        let _g = SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut g = Governor::new(6 * GIB, 0, true);
         g.floor = 3_500_000_000;
         g.set_world(1);
@@ -1011,7 +1013,7 @@ mod tests {
 
     #[test]
     fn dsv41_mem1_snapshot_budget_host_reserve_follows_the_tightest_rank() {
-        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        let _g = SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut g = Governor::new(6 * GIB, 0, true);
         g.floor = 3_500_000_000;
         g.set_world(2);
@@ -1089,7 +1091,7 @@ mod tests {
 
     #[test]
     fn tp2_head_transient_is_charged_before_the_pool() {
-        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        let _g = SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut g = Governor::new(6 * GIB, 0, false);
         g.floor = 3_500_000_000;
         g.set_world(2);
@@ -1107,7 +1109,7 @@ mod tests {
 
     #[test]
     fn tp2_multi_lane_graph_growth_is_reserved() {
-        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        let _g = SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut g = Governor::new(6 * GIB, 0, false);
         g.floor = 3_500_000_000;
         g.set_world(2);
@@ -1125,7 +1127,7 @@ mod tests {
 
     #[test]
     fn tp1_and_single_lane_keep_the_exact_setpoint() {
-        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        let _g = SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut g = Governor::new(6 * GIB, 0, false);
         g.floor = 3_500_000_000;
         g.set_world(2);
@@ -1146,13 +1148,19 @@ mod tests {
 
     #[test]
     fn tokenization_reservation_is_skipped_for_small_texts() {
+        let _g = SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(reserve_tokenization(64 * 1024).is_none());
-        assert!(reserve_tokenization(1 << 20).is_none());
+        assert!(reserve_tokenization(256 * 1024).is_none(), "58K estimated tokens: below the threshold");
+        // leg PFX6: a 160K-token agent turn (~0.6 MB of text) is reserved now
+        let g = reserve_tokenization(600 * 1024).expect("a mid-size prompt reserves its transient");
+        assert!(transient_pending() > 0);
+        drop(g);
+        assert_eq!(transient_pending(), 0);
     }
 
     #[test]
     fn tokenization_guard_counts_and_releases() {
-        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        let _g = SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_test_host_anon(830 * MIB);
         let before = transient_pending();
         let g = TransientGuard::begin(123 * MIB);
@@ -1164,7 +1172,7 @@ mod tests {
 
     #[test]
     fn fix3b_turn2_pending_materializes_and_keeps_the_tail() {
-        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        let _g = SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut g = Governor::new(6 * GIB, 0, false);
         g.floor = 3_500_000_000;
         g.set_world(2);
@@ -1192,7 +1200,7 @@ mod tests {
 
     #[test]
     fn fix3b_turn3_pending_materializes_and_keeps_the_tail() {
-        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        let _g = SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut g = Governor::new(6 * GIB, 0, false);
         g.floor = 3_500_000_000;
         g.set_world(2);
@@ -1215,7 +1223,7 @@ mod tests {
 
     #[test]
     fn fix3b_ceiling_pending_forces_the_tail_eviction() {
-        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        let _g = SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut g = Governor::new(6 * GIB, 0, false);
         g.floor = 3_500_000_000;
         g.set_world(2);
@@ -1232,7 +1240,7 @@ mod tests {
 
     #[test]
     fn fix3b_concurrent_reservations_share_the_base_and_reset() {
-        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        let _g = SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_test_host_anon(830 * MIB);
         let a = TransientGuard::begin(300 * MIB);
         let b = TransientGuard::begin(200 * MIB);
@@ -1253,7 +1261,7 @@ mod tests {
 
     #[test]
     fn fix3b_stock_and_tp1_keep_the_setpoint() {
-        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        let _g = SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_test_host_anon(830 * MIB);
         let pending = TransientGuard::begin(486 * MIB);
         let mut g = Governor::new(6 * GIB, 0, false);

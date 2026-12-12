@@ -244,6 +244,39 @@ impl PrefixPool {
         true
     }
 
+    /// Leg PFX6: whether an equal-or-stronger state already covers `tokens` -- what `prepare_insert_vl` reports as
+    /// `Prepare::Duplicate` -- without touching the pool.
+    pub(crate) fn covers_state(&self, tokens: &[u32], spans: &[ImageSpanKey], is_tail: bool, is_full: bool) -> bool {
+        let pos = tokens.len();
+        let rule = attn_rule();
+        let entry_spans = spans_covering(spans, pos);
+        self.entries.iter().any(|e| {
+            e.snap.pos == pos && e.rule == rule && e.tokens[..] == tokens[..] && e.image_spans == entry_spans
+                && (e.snap.tail || (!is_tail && (!is_full || e.snap.min_suffix == 0)))
+        })
+    }
+
+    /// Leg PFX6: an upper bound on what evictions could give back to the box before a prompt-end tail of `tokens` is
+    /// copied: the ancestor tail the accounting pass may recycle, plus every non-tail state that is not `protect`ed and
+    /// owns whole driver-pool segments (`LIVE_FREE_SEGMENT`; smaller frees return nothing). Other lanes' tails are not
+    /// counted: the live retry never spends them.
+    pub(crate) fn reclaimable_for_tail(&self, tokens: &[u32], spans: &[ImageSpanKey], protect: &[u64]) -> u64 {
+        let pos = tokens.len();
+        let rule = attn_rule();
+        let ancestor = if spans.is_empty() {
+            self.entries.iter()
+                .filter(|e| e.snap.tail && e.rule == rule && e.image_spans.is_empty() && e.snap.pos < pos && tokens.starts_with(&e.tokens))
+                .max_by_key(|e| e.snap.pos)
+                .map_or(0, |e| e.snap.bytes)
+        } else { 0 };
+        let ancestor = if ancestor >= LIVE_FREE_SEGMENT { ancestor } else { 0 };
+        let others: u64 = self.entries.iter()
+            .filter(|e| !e.snap.tail && !protect.contains(&e.id) && e.snap.bytes >= LIVE_FREE_SEGMENT)
+            .map(|e| e.snap.bytes)
+            .sum();
+        ancestor.saturating_add(others)
+    }
+
     /// Leg PFX4: evict one non-tail state that is not `protect`ed, to turn accounting bytes into real free
     /// memory. Prefer the smallest state that alone covers `deficit` and owns at least one driver pool
     /// segment (`LIVE_FREE_SEGMENT`): a free inside a shared segment returns nothing. Otherwise take the
