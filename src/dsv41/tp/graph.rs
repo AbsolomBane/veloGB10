@@ -252,6 +252,8 @@ impl TpModel<'_> {
                 super::metrics::graph_shapes(self.graphs.as_ref().unwrap().seen.len());
                 return Ok(false);
             }
+            let n = rows.unwrap_or(0) as u64;
+            super::mem::trace(self, "graph-capture-before", n);
             let tab = match rows { Some(r) => Some(self.graph_tables(r)?), None => None };
             self.f.g.sync()?;
             self.gtab = tab;
@@ -269,6 +271,7 @@ impl TpModel<'_> {
                 anyhow::bail!("dsv41 TP graph capture failed ({msg}); the call cannot be re-run eagerly after a partial capture");
             }
             self.graphs.as_mut().unwrap().make_room(1);
+            super::mem::trace(self, "graph-instantiate-before", n);
             let f0 = free_mem();
             let mut exec: sys::CUgraphExec = std::ptr::null_mut();
             let r = unsafe { sys::cuGraphInstantiateWithFlags(&mut exec, graph, 0) };
@@ -283,6 +286,7 @@ impl TpModel<'_> {
             LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             gr.captures += 1;
             super::metrics::graph_capture();
+            super::mem::trace(self, "graph-instantiate-after", n);
         }
         // leg PG1: a rows-keyed call replays with this call's segmentation (its tables rewritten before the launch)
         if self.rk.live {

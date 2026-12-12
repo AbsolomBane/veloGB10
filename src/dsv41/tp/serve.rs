@@ -353,7 +353,12 @@ impl<'a> TpServe<'a> {
     fn upkeep(&mut self, trim_gap: Option<std::time::Duration>) {
         let now = std::time::Instant::now();
         if let Some(gap) = trim_gap {
-            if self.trim_at.map_or(true, |t| now.duration_since(t) >= gap) { super::mem::trim(&self.m.f.g.dev); self.trim_at = Some(now); }
+            if self.trim_at.map_or(true, |t| now.duration_since(t) >= gap) {
+                super::mem::trace(&self.m, "trim-before", 0);
+                super::mem::trim(&self.m.f.g.dev);
+                super::mem::trace(&self.m, "trim-after", 0);
+                self.trim_at = Some(now);
+            }
         }
         if self.ledger_at.map_or(true, |t| now.duration_since(t) >= std::time::Duration::from_secs(1)) {
             let sb = self.snap_bytes();
@@ -619,6 +624,7 @@ impl<'a> TpServe<'a> {
                 }
             }
             Op::Snap { lane, id } => {
+                super::mem::trace(&self.m, "snapshot-before", u64::from(id));
                 let mut s = self.m.snapshot(lane)?;
                 if self.tap_owner[lane] == Some(s.pos) && s.kind == StateKind::Full {
                     // leg CE3: taken right after the prompt's last call: keep its tail taps with it
@@ -634,9 +640,11 @@ impl<'a> TpServe<'a> {
                 d.snap_full = s.kind == StateKind::Full;
                 d.snap_tail = s.tail.is_some();
                 self.snaps.insert(id, s);
+                super::mem::trace(&self.m, "snapshot-after", u64::from(id));
                 self.upkeep(None);
             }
             Op::Restore { lane, id } => {
+                super::mem::trace(&self.m, "restore-before", u64::from(id));
                 let s = self.snaps.get(&id).with_context(|| format!("restore: no state {id} on rank {}", self.rank))?;
                 if let Some(mapped) = self.m.kv_pool_mapped_rows(lane) {
                     ensure!(s.pos <= mapped, "restore: state at {} exceeds mapped KV extent {mapped}", s.pos);
@@ -653,6 +661,7 @@ impl<'a> TpServe<'a> {
                 if let Some(c) = self.sp.copy.as_mut() { c.invalidate_lane(lane); }
                 self.sp.cpv.reset_lane(lane);
                 self.pf_origin[lane] = None;
+                super::mem::trace(&self.m, "restore-after", u64::from(id));
             }
             Op::Cut { lane, top_k, top_p, min_p } => { self.sp.cutcfg[lane] = super::cut::CutCfg { top_k: top_k as usize, top_p, min_p }; }
             Op::Force { lane, drop, tok } => {
@@ -678,7 +687,12 @@ impl<'a> TpServe<'a> {
                 self.guard.agree("serve force", fold(drop as u32, tok))?;
                 d.tok = tok;
             }
-            Op::Free { id } => { self.snaps.remove(&id); self.upkeep(Some(std::time::Duration::from_secs(1))); }
+            Op::Free { id } => {
+                super::mem::trace(&self.m, "prefix-free-before", u64::from(id));
+                self.snaps.remove(&id);
+                super::mem::trace(&self.m, "prefix-free-after", u64::from(id));
+                self.upkeep(Some(std::time::Duration::from_secs(1)));
+            }
             Op::Truncate { lane, pos } => {
                 self.m.rollback(lane, pos as usize)?;
                 if let Some(c) = self.sp.copy.as_mut() { c.invalidate_lane(lane); }

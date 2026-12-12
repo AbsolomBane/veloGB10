@@ -884,7 +884,9 @@ impl TpModel<'_> {
             let front = st.front.as_ref().map(|(a, b)| (at(a.bytes), at(b.bytes)));
             srcs.push((s, n, kv, iq, is_, front));
         }
+        super::mem::trace(self, "snapshot-alloc-before", off as u64);
         let mem = g.buf(off)?;
+        super::mem::trace(self, "snapshot-alloc-after", off as u64);
         let base = mem.ptr();
         for (w, &(q, sc)) in ln.win.iter().zip(&rings) {
             g.d2d(base + q as u64, w.ring_q.ptr(), w.ring_q.bytes)?;
@@ -901,6 +903,7 @@ impl TpModel<'_> {
             }
         }
         g.sync()?;
+        super::mem::trace(self, "snapshot-copy-after", off as u64);
         let bytes = mem.bytes;
         let vl_types = if ln.vl_types.is_empty() {
             Vec::new()

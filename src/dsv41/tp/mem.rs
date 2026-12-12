@@ -163,6 +163,18 @@ pub fn scratch_need(layers: &[Option<TpLayer>], head: Option<&(DenseWeight, Back
 /// `/proc/meminfo` MemAvailable in bytes.
 pub fn avail() -> Option<u64> { crate::uma_mem::avail() }
 
+/// Sample local allocation events on each rank write-side, without another TP message or GPU fence.
+pub(super) fn trace(model: &TpModel<'_>, event: &str, value: u64) {
+    if model.world != 2 || !crate::boot_report::debug() { return; }
+    let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let available = avail().unwrap_or(0);
+    let (reserved, used) = pool_mem(&model.f.g.dev);
+    let (anon, shared) = rss();
+    let graphs = model.graphs.as_ref().map_or(0, |g| g.bytes());
+    crate::reprintln!("[dsv41-mem] time_ns={} rank={} event={event} value={value} available={available} cuda_reserved={reserved} cuda_used={used} host_anon={anon} host_shared={shared} graphs={graphs}",
+        time.as_nanos(), model.rank);
+}
+
 /// One `/proc/meminfo` field in bytes.
 pub fn meminfo(key: &str) -> Option<u64> { crate::uma_mem::meminfo(key) }
 
