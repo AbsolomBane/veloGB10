@@ -42,6 +42,8 @@ pub const PROCESS_EST: u64 = 1280 * MIB;
 pub const SPEC_EST: u64 = 48 * MIB;
 /// What the governor keeps free above the memwatch floor besides one prefix state.
 pub const RESERVE: u64 = 3 * GIB / 2;
+/// Extra headroom for observed host and graph transients between pooled serving samples.
+const SHARED_KV_TRANSIENT_RESERVE: u64 = 256 * MIB;
 /// The Engram row cache's smallest size the fit caps it to.
 pub const CACHE_FLOOR_MIB: u64 = 512;
 
@@ -393,6 +395,10 @@ impl Governor {
 
     pub(crate) fn set_kv_pool_guard(&mut self, enabled: bool) { self.kv_pool_guard = enabled; }
 
+    pub(super) fn reserve_bytes(&self) -> u64 {
+        self.reserve + if self.kv_pool_guard { SHARED_KV_TRANSIENT_RESERVE } else { 0 }
+    }
+
     /// Whether the 250 ms sample is due (the caller sends one memory probe before polling).
     pub fn sample_due(&self) -> bool { self.last.map_or(true, |t| t.elapsed() >= self.every) }
 
@@ -469,13 +475,14 @@ impl Governor {
         if tail_bytes.is_none() && self.last.is_some_and(|t| t.elapsed() < self.every) { return None; }
         self.last = Some(Instant::now());
         let mut a = if self.kv_pool_guard { read().unwrap_or(0) } else { read()? };
-        let mut al = if self.limits_pool() { self.allowance(pool_bytes, a, nodes, self.reserve) } else { self.max };
+        let reserve = self.reserve_bytes();
+        let mut al = if self.limits_pool() { self.allowance(pool_bytes, a, nodes, reserve) } else { self.max };
         let need = pool_bytes.max(tail_bytes.unwrap_or(0)).min(self.max);
         if let Some(reclaim) = reclaim {
             if al < need {
                 if let Some(after) = self.reclaim_and_read(a, read, reclaim) {
                     a = after;
-                    al = self.allowance(pool_bytes, a, nodes, self.reserve);
+                    al = self.allowance(pool_bytes, a, nodes, reserve);
                 }
             }
         }
@@ -493,7 +500,7 @@ impl Governor {
         if self.reserve_snap && !self.kv_pool_guard { return None; }
         let Some(free) = read() else { return Some(0); };
         let overhead = pos as u64 * 9 + 32 * MIB;
-        let reserve = self.reserve + overhead;
+        let reserve = self.reserve_bytes() + overhead;
         let nodes = self.node_samples();
         let budget = self.allowance(pool_bytes, free, &nodes, reserve);
         if budget >= bytes { return Some(budget); }
@@ -704,11 +711,11 @@ mod tests {
         g.floor = floor;
         g.set_world(2);
         g.set_kv_pool_guard(true);
-        let node = floor + RESERVE + 10 * MIB;
+        let node = floor + RESERVE + 300 * MIB;
         let head = floor + RESERVE + GIB;
         let prev = 32 * MIB;
         assert_eq!(g.poll_with_nodes(prev, Some(0), &[Some((node, floor))], || Some(head), None::<fn()>),
-                   Some(prev + 10 * MIB));
+                   Some(prev + 44 * MIB));
         assert_eq!(g.poll_with_nodes(prev, Some(0), &[None], || Some(head), None::<fn()>), Some(0));
         assert_eq!(g.poll_with_nodes(prev, Some(0), &[Some((node, floor))], || None, None::<fn()>), Some(0));
 
@@ -716,7 +723,7 @@ mod tests {
         let prev = 2 * GIB;
         let node = floor - 64 * MIB;
         assert_eq!(g.poll_with_nodes(prev, Some(0), &[Some((node, floor))], || Some(head), None::<fn()>),
-                   Some(prev - RESERVE - 64 * MIB));
+                   Some(prev - RESERVE - SHARED_KV_TRANSIENT_RESERVE - 64 * MIB));
     }
 
     #[test]

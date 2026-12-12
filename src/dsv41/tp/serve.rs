@@ -1513,17 +1513,21 @@ impl<'a, 'b> TpForward<'a, 'b> {
     /// The pool's allowance at the end of the boot and the line that says it (None = the asked budget fits).
     pub fn pool_line(&mut self, budget: u64) -> Option<String> {
         let snap_max = super::mem::snap_bytes(self.s.m.cfg, self.max_seq);
+        let pooled = self.kv_pool_enabled();
         let g = self.gov.get_or_insert_with(|| super::mem::Governor::new(budget, snap_max, self.reserve_snap));
         g.set_world(self.s.m.world);
+        g.set_kv_pool_guard(pooled);
         let free = super::mem::avail()?;
         if !g.limits_pool() { return None; }
-        let a = super::mem::pool_allowance(0, free, g.floor, g.reserve, budget);
+        let reserve_bytes = g.reserve_bytes();
+        let a = super::mem::pool_allowance(0, free, g.floor, reserve_bytes, budget);
         if a >= budget { return None; }
         let gb = |b: u64| b as f64 / 1e9;
-        let reserve = if self.reserve_snap { "one 1.5 GB reserve + one state of the longest context" }
+        let reserve = if pooled { "1.5 GiB reserve and 256 MiB for pooled transient allocations" }
+                      else if self.reserve_snap { "one 1.5 GB reserve + one state of the longest context" }
                       else { "1.5 GiB reserve with live headroom checks before snapshot copies" };
         Some(format!("prefix pool: {:.1} GB of the asked {:.1} GB for now: this box has {:.1} GB free, and the pool keeps {:.1} GB above the {:.1} GB memory-watchdog floor ({reserve}); it grows as memory frees up and gives states back before the floor (velogb10_dsv41_mem_*)",
-                     gb(a), gb(budget), gb(free), gb(g.reserve), gb(g.floor)))
+                     gb(a), gb(budget), gb(free), gb(reserve_bytes), gb(g.floor)))
     }
 
     fn flush_frees(&mut self) -> Result<()> { self.flush_frees_inner(false).map(|_| ()) }
