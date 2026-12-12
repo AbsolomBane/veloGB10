@@ -150,6 +150,7 @@ impl TpModel<'_> {
     }
 
     fn prefill_sched(&mut self, lane: usize, toks: &[u32], p: usize, start: usize, chunk: usize, sched: &Schedule, taps: TapDst, want_head: bool) -> Result<Prefilled> {
+        self.kv_pool_require_rows(lane, toks.len())?;
         let cfg = self.cfg;
         let (d, hc) = (cfg.hidden, cfg.hc);
         let t0 = p.saturating_sub(super::spec::TAP_ROWS);
@@ -866,6 +867,7 @@ impl TpSnap {
 impl TpModel<'_> {
     /// Snapshot lane `lane` (device copies on the stream into one allocation).
     pub fn snapshot(&mut self, lane: usize) -> Result<TpSnap> {
+        self.kv_pool_require_rows(lane, self.lanes[lane].pos)?;
         let g = self.f.g;
         let ln = &self.lanes[lane];
         let a256 = |n: usize| (n + 255) / 256 * 256;
@@ -910,6 +912,7 @@ impl TpModel<'_> {
 
     /// Restore a snapshot into lane `lane` (its state becomes the snapshot's; the Engram hash state from the tokens).
     pub fn restore(&mut self, lane: usize, s: &TpSnap) -> Result<()> {
+        self.kv_pool_require_rows(lane, s.pos)?;
         let g = self.f.g;
         let ln = &mut self.lanes[lane];
         let base = s.mem.ptr();

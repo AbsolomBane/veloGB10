@@ -50,6 +50,14 @@ pub struct RowOut {
 /// a prompt whose last few tokens changed, or a short extension of it.
 pub struct Snapshot { pub pos: usize, pub bytes: u64, pub data: Box<dyn Any + Send>, pub min_suffix: usize, pub tail: bool }
 
+/// Admission into the shared live-lane KV pool, before a request owns a lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvPoolAdmission {
+    Ready,
+    Wait,
+    Impossible,
+}
+
 pub trait Forward {
     fn vocab(&self) -> usize;
     /// Lanes the forward holds state for.
@@ -117,6 +125,11 @@ pub trait Forward {
     }
     /// The lane is free; its state may be dropped.
     fn release(&mut self, lane: usize);
+    fn kv_pool_enabled(&self) -> bool { false }
+    /// Check the full mapped extent needed for admission without changing the pool.
+    fn kv_pool_admission(&self, _lane: usize, _rows: usize) -> KvPoolAdmission { KvPoolAdmission::Ready }
+    /// Map through the exclusive row extent. A capacity refusal returns false without changing lane state.
+    fn kv_pool_ensure(&mut self, _lane: usize, _rows: usize) -> Result<bool> { Ok(true) }
     /// JSON-schema constrained decoding bitset for `lane` (`bits = None` while deferred/unmasked; `nospec` disables speculation).
     fn set_schema_mask(&mut self, _lane: usize, _bits: Option<&[u32]>, _nospec: bool) -> Result<()> { Ok(()) }
     // ---- the round-based forward (leg SE): speculation draws its own tokens ----

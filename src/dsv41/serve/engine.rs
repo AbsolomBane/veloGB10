@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 
-use super::forward::{Forward, PrefillItem, RowOut, StartItem, StepRow};
+use super::forward::{Forward, KvPoolAdmission, PrefillItem, RowOut, StartItem, StepRow};
 use super::metrics as m;
 use super::prefix::{snapshot_plan, PrefixPool};
 use super::sampler::{self, Sampling};
@@ -206,6 +206,8 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
     if let Some(p) = pool.as_mut() { govern(&mut *fwd, p, pool_budget); m::set(&m::PFX_BUDGET, p.budget()); }
     let max_seq = fwd.max_seq_len();
     let ba = batch_admit_mode();
+    let kv_pool = fwd.kv_pool_enabled();
+    let mut decode_waits_for_kv = false;
 
     'outer: loop {
         // ---- intake: block when completely idle, drain otherwise ----
@@ -249,24 +251,63 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
         if let Some(p) = pool.as_mut() { govern(&mut *fwd, p, pool_budget); }
 
         // ---- admission ----
+        let mut admission_waits_for_kv = false;
         while let Some(li) = lanes.iter().position(|l| l.is_none()) {
+            if decode_waits_for_kv && lanes.iter().any(Option::is_some) { break; }
             let pick = crate::kelly_sched::pick_admission_idx(
                 queue.len(),
                 crate::kelly_sched::sched_policy(),
                 std::time::Instant::now(),
                 |i| (queue[i].0.prompt.len(), queue[i].1),
             );
-            let Some((job, _)) = pick.and_then(|idx| queue.remove(idx)) else { break };
+            let Some(idx) = pick else { break };
+            let mut kv_error = None;
+            let mut kv_reserved = false;
+            if kv_pool {
+                let job = &queue[idx].0;
+                let len = job.prompt.len();
+                if !job.cancel.load(Ordering::SeqCst) && !job.tx.is_closed() && len != 0 && len < max_seq {
+                    // Reserve the entire prompt before any restore or batch prefill. Initial verify
+                    // headroom keeps a just-admitted prompt from immediately blocking its own decode.
+                    let rows = if job.score { len } else { kv_round_extent(len, max_seq) };
+                    match fwd.kv_pool_admission(li, rows) {
+                        KvPoolAdmission::Wait => { admission_waits_for_kv = true; break; }
+                        KvPoolAdmission::Impossible => {
+                            kv_error = Some(format!("the shared KV pool cannot hold this {len}-token prompt and its required headroom"));
+                        }
+                        KvPoolAdmission::Ready => {
+                            fwd.release(li);
+                            match fwd.kv_pool_ensure(li, rows) {
+                                Ok(true) => kv_reserved = true,
+                                Ok(false) => { admission_waits_for_kv = true; break; }
+                                Err(e) => {
+                                    fwd.release(li);
+                                    kv_error = Some(format!("shared KV mapping failed: {e:#}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let (job, _) = queue.remove(idx).expect("selected job");
             waiting.fetch_sub(1, Ordering::SeqCst);
             m::dec(&m::WAITING);
-            if job.cancel.load(Ordering::SeqCst) || job.tx.is_closed() { m::inc(&m::REQ_CANCELLED); continue; }
+            if job.cancel.load(Ordering::SeqCst) || job.tx.is_closed() {
+                if kv_reserved { fwd.release(li); }
+                m::inc(&m::REQ_CANCELLED);
+                continue;
+            }
             if job.prompt.is_empty() || job.prompt.len() + 1 > max_seq {
                 let _ = job.tx.send(Out::Failed(format!("the prompt has {} tokens and the lane holds {max_seq}", job.prompt.len())));
                 continue;
             }
+            if let Some(e) = kv_error {
+                let _ = job.tx.send(Out::Failed(e));
+                continue;
+            }
             if job.score {
                 // score mode: one exact prefill in this lane, the log-probs back, the lane free again
-                fwd.release(li);
+                if !kv_pool { fwd.release(li); }
                 let _ = job.tx.send(Out::Admitted { cached: 0 });
                 m::inc(&m::SCORE_REQS);
                 match fwd.score(li, &job.prompt) {
@@ -286,6 +327,16 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
             }
         }
         m::set(&m::ACTIVE, lanes.iter().flatten().count() as u64);
+
+        // A temporary all-rank headroom refusal can also occur with every lane idle.
+        // Keep the request queued without polling the network or memory in a tight loop.
+        if admission_waits_for_kv && lanes.iter().all(Option::is_none) && !fwd.fatal() {
+            match rx.recv_timeout(std::time::Duration::from_millis(250)) {
+                Ok(j) => queue.push_back((j, std::time::Instant::now())),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break 'outer,
+            }
+        }
 
         // ---- cancellations ----
         for (li, slot) in lanes.iter_mut().enumerate() {
@@ -366,11 +417,14 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
 
         // ---- one decode step over the decoding lanes ----
         if fwd.rounds() {
-            let dec: Vec<(usize, usize)> = lanes.iter().enumerate().filter_map(|(i, l)| {
+            let mut dec: Vec<(usize, usize)> = lanes.iter().enumerate().filter_map(|(i, l)| {
                 let l = l.as_ref().filter(|l| l.pf_next >= l.job.prompt.len() && !l.need_start)?;
                 let sup = if l.job.ignore_eos { 6 } else { l.job.min_tokens.saturating_sub(l.gen).min(6) };
                 Some((i, sup))
             }).collect();
+            if kv_pool {
+                decode_waits_for_kv = prepare_kv_round(fwd, &mut lanes, &mut dec, max_seq);
+            }
             if !dec.is_empty() {
                 let mut mask_err = None;
                 for &(li, _) in &dec {
@@ -428,6 +482,41 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
     }
     m::set(&m::ACTIVE, 0);
     fwd.shutdown();
+}
+
+fn kv_round_extent(pos: usize, max_seq: usize) -> usize {
+    pos.saturating_add(crate::dsv41::gpu::dspark::WIDE_RPL).min(max_seq)
+}
+
+/// Keep lanes with pinned extents in this round. Give blocked lanes another chance when
+/// another request can still make progress or prefill. Only break a capacity deadlock.
+fn prepare_kv_round(
+    fwd: &mut dyn Forward,
+    lanes: &mut [Option<Lane>],
+    dec: &mut Vec<(usize, usize)>,
+    max_seq: usize,
+) -> bool {
+    let mut blocked = Vec::new();
+    dec.retain(|&(li, _)| {
+        let l = lanes[li].as_ref().expect("round lane");
+        let rows = kv_round_extent(fwd.lane_pos(li).unwrap_or(l.pos), max_seq);
+        match fwd.kv_pool_ensure(li, rows) {
+            Ok(true) => true,
+            Ok(false) => { blocked.push(li); false }
+            Err(e) => { fail_lane(fwd, lanes, li, &format!("shared KV mapping failed: {e:#}")); false }
+        }
+    });
+    let prefilling = lanes.iter().flatten().any(|l| l.pf_next < l.job.prompt.len() || l.need_start);
+    if dec.is_empty() && !prefilling && !fwd.fatal() {
+        if let Some(&li) = blocked.iter().max_by_key(|&&li| (lanes[li].as_ref().expect("blocked lane").admitted_at, li)) {
+            crate::reprintln!("dsv41: shared KV pool cannot grow any running lane; ending lane {li} with finish=length");
+            // Return capacity before doing any more prefix-pool work.
+            end_rounds(fwd, None, li, &mut lanes[li], Finish::Length);
+            lanes[li] = None;
+            fwd.release(li);
+        }
+    }
+    !blocked.is_empty()
 }
 
 /// Leg MEM1 / PFX2: the pool's budget from the forward's allowance (the box's free memory above the floor + reserve);
@@ -583,7 +672,7 @@ pub(crate) fn plan_for(fwd: &dyn Forward, cfg: &EngineCfg, plen: usize, cached: 
 }
 
 fn admit(fwd: &mut dyn Forward, pool: Option<&mut PrefixPool>, cfg: &EngineCfg, li: usize, mut job: Job) -> Result<Lane, (Job, anyhow::Error)> {
-    fwd.release(li);
+    if !fwd.kv_pool_enabled() { fwd.release(li); }
     let mut cached = 0;
     let mut fed = Vec::new();
     let mut refused: Vec<u64> = Vec::new();
@@ -1031,3 +1120,7 @@ fn end_rounds(fwd: &mut dyn Forward, pool: Option<&mut PrefixPool>, li: usize, s
 #[cfg(test)]
 #[path = "engine_govern_tests.rs"]
 mod govern_tests;
+
+#[cfg(test)]
+#[path = "engine_kv_pool_tests.rs"]
+mod kv_pool_tests;

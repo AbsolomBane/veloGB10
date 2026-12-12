@@ -35,6 +35,7 @@ pub mod graph;
 pub mod hostprof;
 pub mod idle;
 pub mod kern;
+pub(crate) mod kv_pool;
 pub mod launch;
 pub mod mem;
 pub mod metrics;

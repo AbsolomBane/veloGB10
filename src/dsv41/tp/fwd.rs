@@ -283,6 +283,8 @@ pub struct TpModel<'a> {
     /// leg P7SP: whether this rank's loaded shard holds `hc_*_fn` whole on every trunk layer, and the cluster-agreed flag
     pub(super) hc_whole_local: bool,
     pub(super) hc_whole_agreed: Option<bool>,
+    /// Dropped after the graphs using these address ranges.
+    kv_pool: Option<super::kv_pool::Pool>,
 }
 
 pub const HEAD_MAX: usize = super::frame::MAX_ROWS;
@@ -302,6 +304,21 @@ impl<'a> TpModel<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(g: &'a Gpu, cs: &'a CudaStream, cfg: &'a Dsv41Config, comm: &'a TpComm, src: &RankSrc, engram_dir: &std::path::Path, hash_dir: &std::path::Path,
                max_rows: usize, max_seq: usize, cache_mib: usize, n_lanes: usize, log: &mut dyn FnMut(String)) -> Result<TpModel<'a>> {
+        Self::new_with_pool(g, cs, cfg, comm, src, engram_dir, hash_dir, max_rows, max_seq, cache_mib, n_lanes, None, log)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_serving(g: &'a Gpu, cs: &'a CudaStream, cfg: &'a Dsv41Config, comm: &'a TpComm, src: &RankSrc,
+                              engram_dir: &std::path::Path, hash_dir: &std::path::Path, max_rows: usize, max_seq: usize,
+                              cache_mib: usize, n_lanes: usize, log: &mut dyn FnMut(String)) -> Result<TpModel<'a>> {
+        let pool_bytes = super::kv_pool::configured_bytes(comm.world(), cfg)?;
+        Self::new_with_pool(g, cs, cfg, comm, src, engram_dir, hash_dir, max_rows, max_seq, cache_mib, n_lanes, pool_bytes, log)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_pool(g: &'a Gpu, cs: &'a CudaStream, cfg: &'a Dsv41Config, comm: &'a TpComm, src: &RankSrc,
+                     engram_dir: &std::path::Path, hash_dir: &std::path::Path, max_rows: usize, max_seq: usize,
+                     cache_mib: usize, n_lanes: usize, pool_bytes: Option<usize>, log: &mut dyn FnMut(String)) -> Result<TpModel<'a>> {
         ensure!((1..=MAX_LANES).contains(&n_lanes), "lanes {n_lanes} (1..={MAX_LANES})");
         let (world, rank) = (comm.world(), comm.rank());
         ensure!(src.world() == world && src.rank == rank, "the shard is rank {} of {}, the link rank {rank} of {world}", src.rank, src.world());
@@ -363,7 +380,7 @@ impl<'a> TpModel<'a> {
             let io = match EngramIo::open(&g.dev, layout, c) {
                 Ok(io) => io,
                 // world 1 on a box that does not hold every head (a slice check): the Engram points are skipped, said here
-                Err(e) if world == 1 => { log(format!("rank 0 (world 1): Engram runtime NOT open ({e:#}); the Engram points are skipped")); return Self::finish_new(f, spare, comm, cs, k, cfg, rg, layers, glob, vision, None, None, 0, 0, max_rows, max_seq, bytes, src, scr, n_lanes); }
+                Err(e) if world == 1 => { log(format!("rank 0 (world 1): Engram runtime NOT open ({e:#}); the Engram points are skipped")); return Self::finish_new(f, spare, comm, cs, k, cfg, rg, layers, glob, vision, None, None, 0, 0, max_rows, max_seq, bytes, src, scr, n_lanes, pool_bytes); }
                 Err(e) => return Err(e.context(format!("Engram runtime on heads {heads:?} in {}", engram_dir.display()))),
             };
             n_own = io.n_own();
@@ -372,13 +389,14 @@ impl<'a> TpModel<'a> {
             eio = Some(io);
             hasher = Some(EngramHasher::from_model_dir(hash_dir)?.context("Engram hasher")?);
         }
-        Self::finish_new(f, spare, comm, cs, k, cfg, rg, layers, glob, vision, eio, hasher, eio_max, n_own, max_rows, max_seq, bytes, src, scr, n_lanes)
+        Self::finish_new(f, spare, comm, cs, k, cfg, rg, layers, glob, vision, eio, hasher, eio_max, n_own, max_rows, max_seq, bytes, src, scr, n_lanes, pool_bytes)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn finish_new(f: Fwd<'a>, spare: Bump, comm: &'a TpComm, cs: &'a CudaStream, k: TpfKernels, cfg: &'a Dsv41Config, rg: Ranges, layers: Vec<Option<TpLayer>>, glob: Global,
                   vision: Option<crate::dsv41::vision::tower::VisionWeights>, eio: Option<EngramIo>, hasher: Option<EngramHasher>, eio_max: usize, n_own: usize,
-                  max_rows: usize, max_seq: usize, bytes: u64, src: &RankSrc, scr: Buf, n_lanes: usize) -> Result<TpModel<'a>> {
+                  max_rows: usize, max_seq: usize, bytes: u64, src: &RankSrc, scr: Buf, n_lanes: usize,
+                  pool_bytes: Option<usize>) -> Result<TpModel<'a>> {
         let g = f.g;
         let (world, rank) = (comm.world(), comm.rank());
         let h = cfg.hidden;
@@ -388,8 +406,16 @@ impl<'a> TpModel<'a> {
         let eout = g.buf((2 * eio_max.max(1) * n_own.max(1) * 256 * 2).max(256))?;
         let vl_mask_buf = g.buf(max_rows.max(256))?;
         // the lanes (leg FW): each holds its windows, its KV-source caches and its Engram hash state
+        let kv_pool = if let Some(bytes) = pool_bytes {
+            g.sync()?;
+            Some(super::kv_pool::Pool::new(&g.dev, cfg, max_seq, n_lanes, bytes)?)
+        } else {
+            None
+        };
         let mut lanes = Vec::with_capacity(n_lanes);
-        for _ in 0..n_lanes { lanes.push(Self::new_lane(g, cfg, max_rows, max_seq)?); }
+        for lane in 0..n_lanes {
+            lanes.push(Self::new_lane_with_pool(g, cfg, max_rows, max_seq, kv_pool.as_ref().map(|pool| (pool, lane)))?);
+        }
         let lane_buf = g.buf(max_rows.max(HEAD_MAX) * 4)?;
         let rk = super::graph::RowKeys { on: crate::opts::lookup("dsv41-graph-keys").and_then(crate::opts::get).as_deref() != Some("split"),
                                          seg: g.buf(2 * n_lanes.max(1) * 4)?, lid: g.buf(max_rows.max(HEAD_MAX) * 4)?, live: false };
@@ -413,17 +439,28 @@ impl<'a> TpModel<'a> {
         g.sync()?;
         let (pos_dev, ids_dev) = (pos_buf.ptr(), ids_buf.ptr());
         let whole = layers.iter().flatten().all(|y| y.mix_a.fn_base != 0 && y.mix_f.fn_base != 0);
+        let pd1 = super::pd1::Pd1::new(world)?;
+        let pa1 = super::pa1::Pa1::new(g, world, max_rows, whole)?;
+        if kv_pool.is_some() {
+            g.sync()?;
+            super::mem::pool_kv_boot_guard(0)?;
+        }
         Ok(TpModel { f, spare, comm, cs, k, cfg, rg, layers, glob, vision, vl_mask_buf, lanes, segs: Vec::new(), lane_buf, rk, pos_dev, ids_dev,
                      eio, hasher, frames, bcast, eout, eio_max, ds, max_rows, world, rank, rows_p, outs, pos_buf, ids_buf, sel_bufs, embed_bcast, tiny, tick, uni_bufs,
                      taps: None, main_proj: None, last: None, win_lo: 0, kc_freq, gm: false, gtab: None, graphs: None, logit_tap: None, weights_bytes: bytes, scr_buf: scr,
-                     mix_cnt, err_w, zrows, pd1: super::pd1::Pd1::new(world)?, pf_ahead: Vec::new(), tail_merge: 0,
+                     mix_cnt, err_w, zrows, pd1, pf_ahead: Vec::new(), tail_merge: 0,
                      eng_in_graph: crate::opts::lookup("dsv41-engram-in-graph").and_then(crate::opts::get).as_deref() != Some("off"), eng_pending: None,
-                     pa1: super::pa1::Pa1::new(g, world, max_rows, whole)?, wide_stash: HashMap::new(), hc_whole_local: whole, hc_whole_agreed: None })
+                     pa1, wide_stash: HashMap::new(), hc_whole_local: whole, hc_whole_agreed: None, kv_pool })
     }
 
     /// One lane's state: per layer the SWA window (ring of 134 slots + linear rows for a prefill call), per KV
     /// source its compressor caches for `max_seq` positions, the Engram hash state.
     pub fn new_lane(g: &Gpu, cfg: &Dsv41Config, max_rows: usize, max_seq: usize) -> Result<Lane> {
+        Self::new_lane_with_pool(g, cfg, max_rows, max_seq, None)
+    }
+
+    fn new_lane_with_pool(g: &Gpu, cfg: &Dsv41Config, max_rows: usize, max_seq: usize,
+                          backing: Option<(&super::kv_pool::Pool, usize)>) -> Result<Lane> {
         let hd = cfg.head_dim;
         let lin_rows = max_rows + cfg.window;
         let mut win = Vec::with_capacity(cfg.layers);
@@ -432,15 +469,58 @@ impl<'a> TpModel<'a> {
             win.push(Window { ring_q: g.buf(slots * hd)?, ring_s: g.buf(slots * hd / 32)?, lin_q: g.buf(lin_rows * hd)?, lin_s: g.buf(lin_rows * hd / 32)?, lin_base: 0, rows: lin_rows });
         }
         let mut srcs = HashMap::new();
-        for &s in &cfg.kv_sources {
+        for (i, &s) in cfg.kv_sources.iter().enumerate() {
             let ratio = cfg.ratio(s);
             let cap = max_seq / ratio.max(1) as usize + 2;
             let rr = cfg.frontier_rows(ratio);
-            srcs.insert(s, SrcState { layer: s, ratio, n_groups: 0, kv_main: g.buf(cap * 288)?, iq: g.buf(cap * 64)?, is: g.buf(cap * 4)?,
+            let [kv_main, iq, is] = if let Some((pool, lane)) = backing {
+                pool.planes(lane, i)
+            } else {
+                [g.buf(cap * 288)?, g.buf(cap * 64)?, g.buf(cap * 4)?]
+            };
+            srcs.insert(s, SrcState { layer: s, ratio, n_groups: 0, kv_main, iq, is,
                                       front: if ratio >= 2 { Some((g.buf(rr * hd * 4)?, g.buf(rr * hd * 4)?)) } else { None }, latent: g.buf((max_rows + 1) * hd * 2)? });
         }
         Ok(Lane { pos: 0, win, src: srcs, hash: NgramHashState::new(), cap_rows: max_rows, max_seq, hist: Vec::new(), temp: 0.0, seed: 0,
                   kind: crate::dsv41::ced::schedule::StateKind::Full, vl_types: Vec::new(), vl_row_ops: Vec::new(), vl_aligner: None })
+    }
+
+    pub(super) fn kv_pool_pages_needed(&self, lane: usize, rows: usize) -> Result<Option<usize>> {
+        self.kv_pool.as_ref().map(|pool| pool.pages_needed(lane, rows)).transpose()
+    }
+
+    pub(super) fn kv_pool_pages_for_rows(&self, rows: usize) -> Option<usize> {
+        self.kv_pool.as_ref().map(|_| super::kv_pool::pages_for_tokens(self.cfg, rows))
+    }
+
+    pub(super) fn kv_pool_free_pages(&self) -> Option<usize> {
+        self.kv_pool.as_ref().map(super::kv_pool::Pool::free_pages)
+    }
+
+    pub(super) fn kv_pool_map(&mut self, lane: usize, rows: usize) -> Result<()> {
+        self.kv_pool.as_mut().context("unexpected KV pool map with pool disabled")?.map(lane, rows)
+    }
+
+    pub(super) fn kv_pool_unmap(&mut self, lane: usize) -> Result<()> {
+        let l = self.lanes.get(lane).context("invalid KV pool lane")?;
+        ensure!(l.pos == 0, "cannot unmap KV lane {lane} with {} live rows", l.pos);
+        self.kv_pool.as_mut().context("unexpected KV pool unmap with pool disabled")?.unmap(lane)
+    }
+
+    pub(super) fn kv_pool_mapped_rows(&self, lane: usize) -> Option<usize> {
+        self.kv_pool.as_ref().and_then(|pool| pool.mapped_rows(lane))
+    }
+
+    pub(super) fn kv_pool_require_rows(&self, lane: usize, rows: usize) -> Result<()> {
+        if let Some(pool) = self.kv_pool.as_ref() {
+            let mapped = pool.mapped_rows(lane).context("invalid KV pool lane")?;
+            ensure!(rows <= mapped, "DS4.1 KV lane {lane} needs {rows} rows but only {mapped} are mapped");
+        }
+        Ok(())
+    }
+
+    pub(super) fn kv_pool_bytes(&self) -> Option<(u64, u64, u64)> {
+        self.kv_pool.as_ref().map(super::kv_pool::Pool::bytes)
     }
 
     /// Capacity of a KV source's caches in groups (every lane is sized alike).
@@ -1410,6 +1490,7 @@ impl<'a> TpModel<'a> {
             ensure!(lane < self.lanes.len(), "lane {lane} of {}", self.lanes.len());
             ensure!(!t.is_empty(), "lane {lane}: no rows");
             ensure!(!segs.iter().any(|s: &Seg| s.lane == lane), "lane {lane} twice in one call");
+            self.kv_pool_require_rows(lane, self.lanes[lane].pos + t.len())?;
             segs.push(Seg { lane, row0: toks.len(), n: t.len(), p0: self.lanes[lane].pos });
             toks.extend_from_slice(t);
         }

@@ -22,7 +22,7 @@
 use super::fwd::{TpLayer, TpModel, HEAD_MAX};
 use crate::dsv41::config::Dsv41Config;
 use crate::dsv41::weights::{BackendKind, DenseWeight};
-use anyhow::Result;
+use anyhow::{ensure, Context, Result};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -234,11 +234,16 @@ pub fn device_parts(m: &TpModel) -> Vec<(&'static str, u64)> {
     v.push(("scratch", m.scr_buf.bytes as u64));
     v.push(("arenas", (m.f.b.base.bytes + m.spare.base.bytes) as u64));
     v.push(("fixed buffers", fixed_dev(m)));
+    let shared = m.kv_pool_bytes();
     let lanes: u64 = m.lanes.iter().map(|ln| {
         ln.win.iter().map(|w| (w.ring_q.bytes + w.ring_s.bytes + w.lin_q.bytes + w.lin_s.bytes) as u64).sum::<u64>()
-            + ln.src.values().map(|s| (s.kv_main.bytes + s.iq.bytes + s.is.bytes + s.latent.bytes) as u64 + s.front.as_ref().map_or(0, |(a, b)| (a.bytes + b.bytes) as u64)).sum::<u64>()
+            + ln.src.values().map(|s| {
+                let position = if shared.is_some() { 0 } else { s.kv_main.bytes + s.iq.bytes + s.is.bytes };
+                (position + s.latent.bytes) as u64 + s.front.as_ref().map_or(0, |(a, b)| (a.bytes + b.bytes) as u64)
+            }).sum::<u64>()
     }).sum();
     v.push(("lanes", lanes));
+    if let Some((physical, _, _)) = shared { v.push(("kv pool (physical)", physical)); }
     if let Some(g) = m.graphs.as_ref() { v.push(("graphs", g.bytes())); }
     v
 }
@@ -300,7 +305,25 @@ pub fn pool_allowance(pool_bytes: u64, avail: u64, floor: u64, reserve: u64, max
 
 /// The same allowance from the already-subtracted free bytes of the tightest rank.
 pub fn pool_allowance_free(pool_bytes: u64, free: u64, reserve: u64, max: u64) -> u64 {
-    (pool_bytes as i128 + free as i128 - reserve as i128).clamp(0, max as i128) as u64
+    pool_allowance_headroom(pool_bytes, free as i128, reserve, max)
+}
+
+fn pool_allowance_headroom(pool_bytes: u64, free: i128, reserve: u64, max: u64) -> u64 {
+    (pool_bytes as i128 + free - reserve as i128).clamp(0, max as i128) as u64
+}
+
+/// Check the rank's actual headroom before committing the physical pages and again after boot.
+/// A precommitted page belongs to this pool even when it is unmapped, and is already charged in MemAvailable.
+pub(crate) fn pool_kv_boot_guard(pending_bytes: u64) -> Result<()> {
+    check_kv_pool_headroom(avail(), floor(), pending_bytes)
+}
+
+fn check_kv_pool_headroom(available: Option<u64>, floor: u64, pending_bytes: u64) -> Result<()> {
+    let available = available.context("DS4.1 KV pool: MemAvailable is unavailable")?;
+    let required = floor.saturating_add(RESERVE).saturating_add(pending_bytes);
+    ensure!(available >= required,
+            "DS4.1 KV pool: {available} B available, need {required} B (floor {floor} B + reserve {RESERVE} B + pending {pending_bytes} B)");
+    Ok(())
 }
 
 /// Per-rank memory samples the nodes report over the per-step control channel (rank 0 is the head).
@@ -319,6 +342,22 @@ pub fn unpack_node_mem(w: u32) -> (u64, u64) {
     (((w >> 10) as u64) << 20, ((w & 0x3FF) as u64) * 1_000_000_000)
 }
 
+// Keep the legacy packet unchanged. In the pooled TP path, round fractional floors upward.
+// The low ten bits encode 0.25 GB units. All ones signals a missing reading or an unrepresentable floor.
+const KV_FLOOR_UNIT: u64 = 250_000_000;
+
+pub(crate) fn pack_node_mem_kv(avail: u64, floor: u64) -> u32 {
+    let a = (avail >> 20).min(0x1FFFF) as u32;
+    let f = floor.div_ceil(KV_FLOOR_UNIT);
+    if a == 0 || f >= 0x3FF { return u32::MAX; }
+    (a << 10) | f as u32
+}
+
+fn unpack_node_mem_kv(word: u32) -> Option<(u64, u64)> {
+    (word != u32::MAX && word >> 10 != 0)
+        .then(|| (((word >> 10) as u64) << 20, ((word & 0x3FF) as u64) * KV_FLOOR_UNIT))
+}
+
 /// The head records one node's sample; `seq` is the probe sequence it came from.
 pub fn set_node_sample(rank: usize, word: u32, seq: u64) {
     if rank == 0 || rank >= 8 { return; }
@@ -328,17 +367,19 @@ pub fn set_node_sample(rank: usize, word: u32, seq: u64) {
 pub fn next_probe_seq() -> u64 { PROBE_SEQ.fetch_add(1, Relaxed) + 1 }
 
 /// The head's governor: samples MemAvailable at most every `every` and returns the pool's allowance.
-pub struct Governor { pub floor: u64, pub reserve: u64, pub max: u64, reserve_snap: bool, world: usize, every: Duration, last: Option<Instant>, pub last_allowance: Option<u64>, trimmed: Option<Instant>, warned: Option<Instant> }
+pub struct Governor { pub floor: u64, pub reserve: u64, pub max: u64, reserve_snap: bool, world: usize, kv_pool_guard: bool, every: Duration, last: Option<Instant>, pub last_allowance: Option<u64>, trimmed: Option<Instant>, warned: Option<Instant> }
 
 impl Governor {
     /// `max` = the pool's asked budget; `snap_max` = one prefix state of the longest context.
     pub fn new(max: u64, snap_max: u64, reserve_snap: bool) -> Governor {
         let reserve = if reserve_snap { RESERVE + snap_max } else { RESERVE };
-        Governor { floor: floor(), reserve, max, reserve_snap, world: 1, every: Duration::from_millis(250), last: None, last_allowance: None, trimmed: None, warned: None }
+        Governor { floor: floor(), reserve, max, reserve_snap, world: 1, kv_pool_guard: false, every: Duration::from_millis(250), last: None, last_allowance: None, trimmed: None, warned: None }
     }
 
     /// The TP world size: the allowance follows the tightest rank, not only the head.
     pub fn set_world(&mut self, world: usize) { self.world = world; }
+
+    pub(crate) fn set_kv_pool_guard(&mut self, enabled: bool) { self.kv_pool_guard = enabled; }
 
     /// Whether the 250 ms sample is due (the caller sends one memory probe before polling).
     pub fn sample_due(&self) -> bool { self.last.map_or(true, |t| t.elapsed() >= self.every) }
@@ -349,35 +390,55 @@ impl Governor {
         let seq = PROBE_SEQ.load(Relaxed);
         (1..self.world).map(|r| {
             let stamp = NODE_STAMP[r].load(Relaxed);
-            if seq != 0 && seq.saturating_sub(stamp) <= 2 { Some(unpack_node_mem(NODE_WORD[r].load(Relaxed))) } else { None }
+            if self.kv_pool_guard {
+                if seq == 0 || stamp != seq { return None; }
+                unpack_node_mem_kv(NODE_WORD[r].load(Relaxed))
+            } else if seq != 0 && seq.saturating_sub(stamp) <= 2 {
+                Some(unpack_node_mem(NODE_WORD[r].load(Relaxed)))
+            } else {
+                None
+            }
         }).collect()
     }
 
-    /// Free bytes above the floor on the tightest rank; a missing/stale node sample falls back to the head alone.
-    fn tightest_free(&mut self, head_avail: u64, nodes: &[Option<(u64, u64)>]) -> u64 {
-        let mut free = head_avail.saturating_sub(self.floor);
-        let mut complete = true;
+    /// Strict headroom can be negative, and becomes unknown if any rank stopped reporting.
+    fn tightest_free(&mut self, head_avail: u64, nodes: &[Option<(u64, u64)>]) -> Option<i128> {
+        let strict = self.kv_pool_guard;
+        if strict && head_avail == 0 { return None; }
+        let headroom = |available: u64, floor: u64| {
+            if strict { available as i128 - floor as i128 } else { available.saturating_sub(floor) as i128 }
+        };
+        let head = headroom(head_avail, self.floor);
+        let mut free = head;
         for n in nodes {
             match n {
-                Some((avail, floor)) => free = free.min(avail.saturating_sub(*floor)),
-                None => complete = false,
+                Some((avail, floor)) => free = free.min(headroom(*avail, *floor)),
+                None => {
+                    self.warn_once();
+                    return (!strict).then_some(head);
+                }
             }
         }
-        if !complete {
-            self.warn_once();
-            return head_avail.saturating_sub(self.floor);
-        }
-        free
+        Some(free)
     }
 
     fn warn_once(&mut self) {
         if self.warned.map_or(true, |t| t.elapsed() >= Duration::from_secs(60)) {
-            crate::reprintln!("dsv41 prefix governor: a node's memory sample is missing or stale; using the head-only allowance (a node may be over-committed)");
+            if self.kv_pool_guard {
+                crate::reprintln!("dsv41 prefix governor: a node's memory sample is missing or stale; withholding prefix allocation");
+            } else {
+                crate::reprintln!("dsv41 prefix governor: a node's memory sample is missing or stale; using the head-only allowance (a node may be over-committed)");
+            }
             self.warned = Some(Instant::now());
         }
     }
 
-    pub fn limits_pool(&self) -> bool { self.floor > 0 || !self.reserve_snap }
+    pub fn limits_pool(&self) -> bool { self.kv_pool_guard || self.floor > 0 || !self.reserve_snap }
+
+    fn allowance(&mut self, pool_bytes: u64, available: u64, nodes: &[Option<(u64, u64)>], reserve: u64) -> u64 {
+        self.tightest_free(available, nodes)
+            .map_or(0, |free| pool_allowance_headroom(pool_bytes, free, reserve, self.max))
+    }
 
     /// Reclaim allocator slack before committing to a cut. A tail that does not fit the last sample may
     /// request a fresh reading at the end of prefill. Both paths apply the same floor, reserve and cap.
@@ -395,16 +456,14 @@ impl Governor {
                        mut read: impl FnMut() -> Option<u64>, reclaim: Option<impl FnOnce()>) -> Option<u64> {
         if tail_bytes.is_none() && self.last.is_some_and(|t| t.elapsed() < self.every) { return None; }
         self.last = Some(Instant::now());
-        let mut a = read()?;
-        let mut free_min = self.tightest_free(a, nodes);
-        let mut al = if self.limits_pool() { pool_allowance_free(pool_bytes, free_min, self.reserve, self.max) } else { self.max };
+        let mut a = if self.kv_pool_guard { read().unwrap_or(0) } else { read()? };
+        let mut al = if self.limits_pool() { self.allowance(pool_bytes, a, nodes, self.reserve) } else { self.max };
         let need = pool_bytes.max(tail_bytes.unwrap_or(0)).min(self.max);
         if let Some(reclaim) = reclaim {
             if al < need {
                 if let Some(after) = self.reclaim_and_read(a, read, reclaim) {
                     a = after;
-                    free_min = self.tightest_free(a, nodes);
-                    al = pool_allowance_free(pool_bytes, free_min, self.reserve, self.max);
+                    al = self.allowance(pool_bytes, a, nodes, self.reserve);
                 }
             }
         }
@@ -419,19 +478,15 @@ impl Governor {
     /// allocator granularity and bookkeeping in addition to the snapshot's device bytes.
     pub(crate) fn snapshot_budget(&mut self, pool_bytes: u64, pos: usize, bytes: u64,
                                  mut read: impl FnMut() -> Option<u64>, reclaim: impl FnOnce()) -> Option<u64> {
-        if self.reserve_snap { return None; }
+        if self.reserve_snap && !self.kv_pool_guard { return None; }
         let Some(free) = read() else { return Some(0); };
         let overhead = pos as u64 * 9 + 32 * MIB;
         let reserve = self.reserve + overhead;
         let nodes = self.node_samples();
-        let free_min = self.tightest_free(free, &nodes);
-        let budget = pool_allowance_free(pool_bytes, free_min, reserve, self.max);
+        let budget = self.allowance(pool_bytes, free, &nodes, reserve);
         if budget >= bytes { return Some(budget); }
         let after = self.reclaim_and_read(free, read, reclaim);
-        Some(after.map_or(0, |a| {
-            let fm = self.tightest_free(a, &nodes);
-            pool_allowance_free(pool_bytes, fm, reserve, self.max)
-        }))
+        Some(after.map_or(0, |a| self.allowance(pool_bytes, a, &nodes, reserve)))
     }
 
     fn reclaim_and_read(&mut self, before: u64, read: impl FnOnce() -> Option<u64>,
@@ -606,6 +661,50 @@ mod tests {
             let a = g.poll_with_nodes(0, None, &nodes, || Some(head), None::<fn()>).unwrap();
             assert!(a <= head_only, "{a} > {head_only}");
         }
+    }
+
+    #[test]
+    fn shared_kv_boot_guard_prices_pending_physical_handles_once() {
+        let floor = 3_500_000_000;
+        let page = crate::kv_vmm::PAGE as u64;
+        let pending = 1_000_000_000u64.div_ceil(page) * page;
+        let required = floor + RESERVE + pending;
+        assert!(check_kv_pool_headroom(Some(required - 1), floor, pending).is_err());
+        assert!(check_kv_pool_headroom(None, floor, pending).is_err());
+        assert!(check_kv_pool_headroom(Some(required), floor, pending).is_ok());
+        assert!(check_kv_pool_headroom(Some(required - pending), floor, 0).is_ok());
+    }
+
+    #[test]
+    fn shared_kv_node_memory_codec_keeps_fractional_floors_conservative() {
+        let avail = 8 * GIB + MIB - 1;
+        assert_eq!(unpack_node_mem_kv(pack_node_mem_kv(avail, 3_500_000_000)), Some((8 * GIB, 3_500_000_000)));
+        assert_eq!(unpack_node_mem_kv(pack_node_mem_kv(avail, 3_500_000_001)), Some((8 * GIB, 3_750_000_000)));
+        assert_eq!(unpack_node_mem_kv(pack_node_mem_kv(avail, u64::MAX)), None);
+        assert_eq!(unpack_node_mem_kv(pack_node_mem_kv(0, 3_500_000_000)), None);
+        assert_eq!(unpack_node_mem(pack_node_mem(avail, 3_500_000_000)), (8 * GIB, 3_000_000_000));
+    }
+
+    #[test]
+    fn shared_kv_prefix_allowance_uses_tightest_rank_after_physical_commit() {
+        let mut g = Governor::new(6 * GIB, 0, true);
+        let floor = 3_500_000_000;
+        g.floor = floor;
+        g.set_world(2);
+        g.set_kv_pool_guard(true);
+        let node = floor + RESERVE + 10 * MIB;
+        let head = floor + RESERVE + GIB;
+        let prev = 32 * MIB;
+        assert_eq!(g.poll_with_nodes(prev, Some(0), &[Some((node, floor))], || Some(head), None::<fn()>),
+                   Some(prev + 10 * MIB));
+        assert_eq!(g.poll_with_nodes(prev, Some(0), &[None], || Some(head), None::<fn()>), Some(0));
+        assert_eq!(g.poll_with_nodes(prev, Some(0), &[Some((node, floor))], || None, None::<fn()>), Some(0));
+
+        // A node already below its watchdog floor must repay that deficit as well as the reserve.
+        let prev = 2 * GIB;
+        let node = floor - 64 * MIB;
+        assert_eq!(g.poll_with_nodes(prev, Some(0), &[Some((node, floor))], || Some(head), None::<fn()>),
+                   Some(prev - RESERVE - 64 * MIB));
     }
 
     #[test]
