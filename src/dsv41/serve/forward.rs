@@ -182,6 +182,9 @@ pub trait Forward {
     fn state_bytes_for(&self, pos: usize, _is_tail: bool) -> Option<u64> { self.state_bytes(pos) }
     /// Leg PFX2: flush any queued device snapshot frees (and trim the device pool when budget is tight) before allocating.
     fn flush_frees(&mut self) -> Result<()> { Ok(()) }
+    /// Leg PFX5: ask the other ranks to give freed device memory back now (a TP node trims at most once a second on its
+    /// own), so the next live check reads what the last evictions freed on every rank. Default: nothing to do.
+    fn trim_peers(&mut self) -> Result<()> { Ok(()) }
     /// Leg PFX4: a snapshot the engine did not take. `reason` is one of "min-pos", "live-budget",
     /// "prepare-insert", "post-eviction" (a refusal) or "duplicate" (a skip: an equal-or-stronger state
     /// already covers it); `est` the bytes it needed, `budget` the governor's allowance at the decision,

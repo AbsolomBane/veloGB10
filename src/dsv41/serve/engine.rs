@@ -567,10 +567,11 @@ const LIVE_EVICT_ROUNDS: usize = 8;
 
 /// Leg PFX2 / VIS1 / PFX4: pre-evict and flush queued device frees BEFORE `fwd.snapshot` allocates on the GPU, skipping
 /// non-tail states that would displace a `tail == true` entry and skipping duplicate snapshots already covered by
-/// `(tokens, spans)`. `protect` = this request's own fallback mids, never evicted for its tail. For a prompt-end tail
-/// (`is_tail`), when the post-eviction live check fails because the frees returned nothing (small states inside shared
-/// 32 MiB pool segments), keep evicting non-tail states -- never another lane's tail -- and re-check, bounded by
-/// `LIVE_EVICT_ROUNDS`. Every other state keeps the single live check.
+/// `(tokens, spans)`. `protect` = this request's own fallback mids: the live retry never evicts them, and the accounting
+/// pass (`prepare_insert_vl`) takes them only after every other request's non-tail state and before any tail. For a
+/// prompt-end tail (`is_tail`), when the post-eviction live check fails because the frees returned nothing (small states
+/// inside shared 32 MiB pool segments), keep evicting non-tail states -- never a tail -- and re-check, bounded by
+/// `LIVE_EVICT_ROUNDS`; every rank trims before each re-check (leg PFX5). Every other state keeps the single live check.
 fn take_snapshot(
     fwd: &mut dyn Forward,
     pool: &mut PrefixPool,
@@ -617,6 +618,9 @@ fn take_snapshot(
     }
     if pool.evictions > ev0 || pool.len() < len0 {
         fwd.flush_frees()?;
+        // Leg PFX5: a prompt-end tail's live check reads every rank; a node would otherwise keep these frees reserved for
+        // up to a second and the retry below would evict more than it needs.
+        if is_tail && live_budget.is_some() { fwd.trim_peers()?; }
     }
     // The projected budget could count evicted bytes still retained by the driver. The live check asks for
     // real free memory; when a free returns nothing, evict another non-tail state and re-check.
@@ -630,11 +634,13 @@ fn take_snapshot(
         }
         let mut rounds = 0usize;
         while live < est {
-            if rounds >= LIVE_EVICT_ROUNDS || pool.evict_for_live(est - live, protect).is_none() {
+            // a dead forward reads 0 free bytes: stop instead of evicting on a reading that means nothing
+            if fwd.fatal() || rounds >= LIVE_EVICT_ROUNDS || pool.evict_for_live(est - live, protect).is_none() {
                 fwd.snapshot_refused("post-eviction", est, budget, live, is_tail);
                 return Ok(None);
             }
             fwd.flush_frees()?;
+            fwd.trim_peers()?;
             live = fwd.prefix_snapshot_budget(0, pos, est, active).unwrap_or(0);
             rounds += 1;
         }
@@ -822,11 +828,14 @@ fn prefill_batch_lanes(
         if l.plan.contains(&plen) {
             let is_tail = fwd.has_tail_snaps();
             if let Some(pool) = pool.as_deref_mut() {
+                let mut captured_tail = false;
                 if let Some(id) = take_snapshot(fwd, pool, li, &l.job.prompt[..plen], &l.job.image_spans, is_tail, true, active,
                                                  if is_tail { &l.mid_snaps[..] } else { &[][..] })? {
-                    if !is_tail { l.mid_snaps.push(id); }
+                    if is_tail { captured_tail = true; } else { l.mid_snaps.push(id); }
                 }
-                if is_tail && !l.mid_snaps.is_empty() && pool.bytes().saturating_mul(2) > pool.budget() {
+                // Leg PFX5: as in `prefill_chunk`, a refused tail keeps the lane's mids as its fallback.
+                let keep_fallback = !captured_tail && l.job.image_spans.is_empty() && fwd.prioritizes_prefix_tail();
+                if is_tail && !keep_fallback && !l.mid_snaps.is_empty() && pool.bytes().saturating_mul(2) > pool.budget() {
                     let dropped = pool.prune_unhit_mid(&l.mid_snaps, 2);
                     l.mid_snaps.clear();
                     if dropped > 0 { fwd.flush_frees()?; }

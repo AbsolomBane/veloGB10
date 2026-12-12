@@ -320,6 +320,32 @@ fn refused_long_tail_leaves_its_best_mid_checkpoint() {
 }
 
 #[test]
+fn refused_tail_in_a_batched_prefill_keeps_the_mid_checkpoint() {
+    // Leg PFX5 (Sol's review of fix4): the batched short/tail prefill pruned the lane's unhit mids even when its tail was
+    // refused; the single-lane path above keeps them. Same setup, through `prefill_batch_lanes`.
+    let mut fwd = ForwardStub::long_tp();
+    let mut pool = PrefixPool::new(AFTER_TURN_3, MIN_KEEP);
+    let mut cfg = EngineCfg::simple(1, vec![1]);
+    cfg.prefix = Some((ASKED, MIN_KEEP));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut lane = admit(&mut fwd, None, &cfg, 0, job(vec![42; LONG], tx)).ok().unwrap();
+    let mid = 600_000;
+    let bytes = fwd.state_bytes_for(mid, false).unwrap();
+    let id = pool.insert_id(&lane.job.prompt[..mid], Snapshot {
+        pos: mid, bytes, data: Box::new(()), min_suffix: 2_541, tail: false,
+    }).unwrap();
+    lane.mid_snaps.push(id);
+    lane.plan = vec![LONG];
+    lane.pf_next = LONG - 1;
+
+    let mut lanes = [Some(lane)];
+    prefill_batch_lanes(&mut fwd, Some(&mut pool), &cfg, &mut lanes, &[0]).unwrap();
+    assert_eq!(pool.positions(), [mid], "a refused tail must leave the reusable mid on the batched path too");
+    assert_eq!(pool.bytes(), bytes);
+    assert!(fwd.captured.is_empty());
+}
+
+#[test]
 fn rollover_prefers_the_strict_ancestor_to_an_unrelated_tail() {
     let mut fwd = ForwardStub::long_tp();
     let mut pool = PrefixPool::new(RECOVERED, MIN_KEEP);
@@ -420,6 +446,14 @@ struct TraceStub {
     captured: Vec<usize>,
     flushes: usize,
     refused: Vec<(&'static str, u64, u64, u64, bool)>,
+    /// Leg PFX5: a TP node's MemAvailable when the node is modelled. Its frees wait in `node_pending` and come back
+    /// only on `trim_peers` (a real node trims on `Op::Free` at most once a second).
+    node: Option<u64>,
+    node_pending: Vec<u64>,
+    peer_trims: usize,
+    /// Leg PFX5: the forward dies at this flush (a failed op): from then on the live check reads 0.
+    die_at_flush: Option<usize>,
+    dead: bool,
 }
 
 impl TraceStub {
@@ -427,8 +461,10 @@ impl TraceStub {
         let mut governor = mem::Governor::new(ASKED, 0, false);
         governor.floor = TRACE_FLOOR;
         governor.set_kv_pool_guard(true);
-        Self { avail, free_q: Arc::default(), governor, captured: Vec::new(), flushes: 0, refused: Vec::new() }
+        Self { avail, free_q: Arc::default(), governor, captured: Vec::new(), flushes: 0, refused: Vec::new(),
+               node: None, node_pending: Vec::new(), peer_trims: 0, die_at_flush: None, dead: false }
     }
+    fn with_node(mut self, avail: u64) -> Self { self.node = Some(avail); self }
     fn entry(&self, pos: usize, bytes: u64, tail: bool) -> Snapshot {
         Snapshot { pos, bytes, data: Box::new(TraceFree { bytes, q: Arc::clone(&self.free_q) }), min_suffix: 0, tail }
     }
@@ -448,6 +484,7 @@ impl Forward for TraceStub {
     fn snapshot(&mut self, _: usize, pos: usize) -> anyhow::Result<Snapshot> {
         let bytes = self.state_bytes_for(pos, true).expect("the trace's prompt-end tail");
         self.avail -= bytes;
+        if let Some(n) = self.node.as_mut() { *n -= bytes; }
         self.captured.push(pos);
         Ok(self.entry(pos, bytes, true))
     }
@@ -462,7 +499,9 @@ impl Forward for TraceStub {
         }
     }
     fn prefix_snapshot_budget(&mut self, pool_bytes: u64, pos: usize, bytes: u64, lanes: usize) -> Option<u64> {
-        let available = self.avail;
+        if self.dead { return Some(0); }   // as `TpForward` reads a dead forward
+        // the tightest rank sets the live check (the node, when modelled and lower)
+        let available = self.node.map_or(self.avail, |n| n.min(self.avail));
         self.governor.snapshot_budget(pool_bytes, pos, bytes, lanes, 1000, || Some(available), || {})
     }
     fn flush_frees(&mut self) -> anyhow::Result<()> {
@@ -470,9 +509,21 @@ impl Forward for TraceStub {
         let freed: Vec<u64> = std::mem::take(&mut *self.free_q.lock().unwrap_or_else(|e| e.into_inner()));
         for b in freed {
             if b >= super::super::prefix::LIVE_FREE_SEGMENT { self.avail += b; }
+            if self.node.is_some() { self.node_pending.push(b); }
+        }
+        if self.die_at_flush == Some(self.flushes) { self.dead = true; }
+        Ok(())
+    }
+    fn trim_peers(&mut self) -> anyhow::Result<()> {
+        self.peer_trims += 1;
+        if let Some(n) = self.node.as_mut() {
+            for b in self.node_pending.drain(..) {
+                if b >= super::super::prefix::LIVE_FREE_SEGMENT { *n += b; }
+            }
         }
         Ok(())
     }
+    fn fatal(&self) -> bool { self.dead }
     fn snapshot_refused(&mut self, reason: &'static str, est: u64, budget: u64, live: u64, is_tail: bool) {
         self.refused.push((reason, est, budget, live, is_tail));
     }
@@ -584,4 +635,41 @@ fn non_tail_snapshot_failing_the_live_check_is_refused_without_the_retry() {
     assert_eq!(pool.evictions, 1, "only the accounting pass evicted; the live retry must not run");
     assert!(fwd.captured.is_empty());
     assert!(pool.snapshot(b_tail).is_some(), "B's tail must survive");
+}
+
+// ---- leg PFX5: the retry trims every rank before it re-checks, and stops on a dead forward --------------------------
+
+#[test]
+fn tp2_node_limited_retry_trims_the_peers_before_each_recheck() {
+    // Sol's review of fix4: the head trims after its frees, a TP node at most once a second. When the node is the
+    // tightest rank, a retry that does not make the peers trim reads the same node memory every round and runs out of
+    // victims. Here the head has room and the node sits at the trace's +354 MB; node frees return only on `trim_peers`.
+    let mut fwd = TraceStub::new(TRACE_LINE + 2_000_000_000).with_node(TRACE_AVAIL);
+    let (mut pool, a_mid, b_tail) = trace_pool(&fwd);
+    let prompt = vec![42u32; TRACE_A_PROMPT];
+    let ev0 = pool.evictions;
+
+    let id = take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1, &[a_mid]).unwrap();
+    assert!(id.is_some(), "the node-limited tail is admitted once the peers trim: {:?}", fwd.refused);
+    assert!(fwd.refused.is_empty(), "no refusal expected: {:?}", fwd.refused);
+    assert_eq!(fwd.peer_trims, 2, "once after the accounting frees, once after the retry's free");
+    assert_eq!(pool.evictions - ev0, 3, "two accounting mids and one retry victim, not a run through every candidate");
+    assert!(pool.snapshot(b_tail).is_some(), "B's tail must survive");
+    assert!(pool.snapshot(a_mid).is_some(), "A's own fallback mid must survive");
+}
+
+#[test]
+fn retry_stops_on_a_dead_forward() {
+    // A failed op makes the TP forward dead, and a dead forward reads 0 free bytes: the retry must stop instead of
+    // evicting states on that reading.
+    let mut fwd = TraceStub::new(TRACE_AVAIL);
+    fwd.die_at_flush = Some(1);
+    let (mut pool, a_mid, b_tail) = trace_pool(&fwd);
+    let prompt = vec![42u32; TRACE_A_PROMPT];
+    let ev0 = pool.evictions;
+
+    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1, &[a_mid]).unwrap().is_none());
+    assert_eq!(fwd.refused.last().map(|r| (r.0, r.3)), Some(("post-eviction", 0)));
+    assert_eq!(pool.evictions - ev0, 2, "only the accounting pass evicted");
+    assert!(pool.snapshot(b_tail).is_some() && pool.snapshot(a_mid).is_some());
 }

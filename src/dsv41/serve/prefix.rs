@@ -314,8 +314,8 @@ impl PrefixPool {
         matches!(self.prepare_insert_vl(tokens, spans, bytes, is_tail, is_full, false, self.budget, &[]), Prepare::Ready)
     }
 
-    /// Leg PFX4: `protect` = states this request must keep as its fallback (its own mid-prompt checkpoints):
-    /// they are never evicted to make room for its prompt-end tail.
+    /// Leg PFX4: `protect` = states this request keeps as its fallback (its own mid-prompt checkpoints): they are
+    /// evicted only after every other request's non-tail state, and before any tail (`evict_one`).
     pub(crate) fn prepare_insert_vl(&mut self, tokens: &[u32], spans: &[ImageSpanKey], bytes: u64,
                                     is_tail: bool, is_full: bool, prioritize_tail: bool, budget: u64,
                                     protect: &[u64]) -> Prepare {
