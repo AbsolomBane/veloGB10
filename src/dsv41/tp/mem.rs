@@ -229,12 +229,47 @@ pub fn host_trim() { crate::uma_mem::trim_host(); }
 // the head's pending host transients (tokenization) and the multi-lane graph reserve
 // ---------------------------------------------------------------------------------------------------------------------
 
-static PENDING_TRANSIENT: AtomicU64 = AtomicU64::new(0);
+/// The head's pending tokenization reservations: the sum of the estimates, the host_anon / MemAvailable
+/// baseline taken when the first reservation began, and the number of live reservations. The effective
+/// charge is only the part that has not materialized yet: the encode's heap is already in MemAvailable,
+/// so charging the full estimate would count the transient twice and evict the tail the request is about
+/// to restore.
+struct PendingState { sum: u64, base_anon: u64, base_avail: u64, count: usize }
+static PENDING: Mutex<PendingState> = Mutex::new(PendingState { sum: 0, base_anon: 0, base_avail: 0, count: 0 });
 static RESERVE_BYTES: AtomicU64 = AtomicU64::new(RESERVE);
 static ACTIVE_LANES: AtomicU64 = AtomicU64::new(0);
 
-/// The tokenization transient the HTTP side has reserved but not yet allocated (head only).
-pub fn transient_pending() -> u64 { PENDING_TRANSIENT.load(Relaxed) }
+#[cfg(test)]
+static TEST_HOST_ANON: AtomicU64 = AtomicU64::new(0);
+
+/// RssAnon from `/proc/self/status` (the same value the `[dsv41-mem]` ledger prints); 0 when unreadable.
+fn host_anon() -> u64 {
+    #[cfg(test)]
+    {
+        let t = TEST_HOST_ANON.load(Relaxed);
+        if t != 0 { return t; }
+    }
+    rss().0
+}
+
+#[cfg(test)]
+pub fn set_test_host_anon(bytes: u64) { TEST_HOST_ANON.store(bytes, Relaxed); }
+
+/// The tokenization transient that has not materialized yet: the sum of the estimates minus the host_anon
+/// growth since the first reservation began (or, if host_anon is unreadable, the MemAvailable drop since
+/// that baseline). Device / snapshot allocations do not move host_anon, so they are not counted as
+/// materialized.
+pub fn transient_pending() -> u64 {
+    let p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if p.sum == 0 { return 0; }
+    let now = host_anon();
+    let grown = if now > 0 && p.base_anon > 0 {
+        now.saturating_sub(p.base_anon)
+    } else {
+        p.base_avail.saturating_sub(avail().unwrap_or(p.base_avail))
+    };
+    p.sum.saturating_sub(grown)
+}
 
 /// The reserve the governor currently keeps above the floor (published for the HTTP wait).
 pub fn reserve_bytes() -> u64 { RESERVE_BYTES.load(Relaxed) }
@@ -246,35 +281,55 @@ pub fn publish_reserve(bytes: u64) { RESERVE_BYTES.store(bytes, Relaxed); }
 pub fn set_active_lanes(n: usize) { ACTIVE_LANES.store(n as u64, Relaxed); }
 pub fn active_lanes() -> usize { ACTIVE_LANES.load(Relaxed) as usize }
 
-/// A pending host transient: add on creation, subtract and return the heap pages on drop.
+/// A pending host transient: add on creation, subtract and return the heap pages on drop. The first live
+/// reservation takes the shared baseline; the last one resets it, so concurrent reservations are counted
+/// together and released together.
 pub struct TransientGuard { bytes: u64 }
 
 impl TransientGuard {
     pub fn begin(bytes: u64) -> Self {
-        PENDING_TRANSIENT.fetch_add(bytes, Relaxed);
+        let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        if p.count == 0 {
+            p.base_anon = host_anon();
+            p.base_avail = avail().unwrap_or(0);
+        }
+        p.count += 1;
+        p.sum = p.sum.saturating_add(bytes);
+        drop(p);
         TransientGuard { bytes }
     }
 }
 
 impl Drop for TransientGuard {
     fn drop(&mut self) {
-        PENDING_TRANSIENT.fetch_sub(self.bytes, Relaxed);
+        let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        p.count = p.count.saturating_sub(1);
+        p.sum = p.sum.saturating_sub(self.bytes);
+        if p.count == 0 {
+            p.sum = 0;
+            p.base_anon = 0;
+            p.base_avail = 0;
+        }
+        drop(p);
         host_trim();
     }
 }
 
 /// Reserve a large prompt's tokenization transient before the encode. The estimate is conservative (640 B per
 /// token, text bytes / 4.5); the caller waits at most 2 s for the governor to bring MemAvailable above
-/// floor + reserve + pending, then proceeds even if the engine is busy (never deadlocks).
+/// floor + reserve + the not-yet-materialized pending, then proceeds even if the engine is busy (never
+/// deadlocks). `host_trim()` runs before the baseline so freed heap from earlier encodes cannot force an
+/// eviction.
 pub fn reserve_tokenization(text_bytes: usize) -> Option<TransientGuard> {
     let est_tokens = (text_bytes as u64).saturating_mul(2) / TOK_TEXT_BYTES_PER_TOKEN;
     if est_tokens < TOK_RESERVE_MIN_TOKENS { return None; }
     let bytes = est_tokens.saturating_mul(TOK_TRANSIENT_PER_TOKEN);
+    host_trim();
     let g = TransientGuard::begin(bytes);
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         let Some(a) = avail() else { break };
-        let need = floor().saturating_add(reserve_bytes()).saturating_add(bytes);
+        let need = floor().saturating_add(reserve_bytes()).saturating_add(transient_pending());
         if a >= need || Instant::now() >= deadline { break; }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -946,6 +1001,7 @@ mod tests {
         g.floor = 3_500_000_000;
         g.set_world(2);
         g.set_kv_pool_guard(true);
+        set_test_host_anon(830 * MIB);
         let pending = TransientGuard::begin(600 * MIB);
         let pool = 866_000_000u64;
         let head = g.floor + RESERVE + 500 * MIB;
@@ -953,6 +1009,7 @@ mod tests {
         assert_eq!(a, pool_allowance(pool, head, g.floor, g.reserve + 600 * MIB, g.max));
         assert!(a < pool, "the pending tokenization transient must force an eviction: {a} vs {pool}");
         drop(pending);
+        set_test_host_anon(0);
     }
 
     #[test]
@@ -1003,10 +1060,126 @@ mod tests {
     #[test]
     fn tokenization_guard_counts_and_releases() {
         let _g = SNAP_TEST_LOCK.lock().unwrap();
+        set_test_host_anon(830 * MIB);
         let before = transient_pending();
         let g = TransientGuard::begin(123 * MIB);
         assert_eq!(transient_pending(), before + 123 * MIB);
         drop(g);
         assert_eq!(transient_pending(), before);
+        set_test_host_anon(0);
+    }
+
+    #[test]
+    fn fix3b_turn2_pending_materializes_and_keeps_the_tail() {
+        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        let mut g = Governor::new(6 * GIB, 0, false);
+        g.floor = 3_500_000_000;
+        g.set_world(2);
+        g.set_kv_pool_guard(true);
+        let line = g.floor + RESERVE;
+        let pool = 866_022_400u64 + 36 * MIB;
+        set_test_host_anon(830 * MIB);
+        let pending = TransientGuard::begin(486 * MIB);
+        // step 1: host_anon 830 MB, head +692 MB
+        let a = g.poll_with_nodes(pool, None, &[], || Some(line + 692 * MIB), None::<fn()>).unwrap();
+        assert!(a >= pool, "turn 2 step 1 must keep the tail: {a} vs {pool}");
+        // step 2: host_anon 1,000 MB (grown 170 MB), head +400 MB
+        set_test_host_anon(1000 * MIB);
+        g.last = None;
+        let a = g.poll_with_nodes(pool, None, &[], || Some(line + 400 * MIB), None::<fn()>).unwrap();
+        assert!(a >= pool, "turn 2 step 2 must keep the tail: {a} vs {pool}");
+        // step 3: host_anon 1,305 MB (grown 475 MB), head +187 MB
+        set_test_host_anon(1305 * MIB);
+        g.last = None;
+        let a = g.poll_with_nodes(pool, None, &[], || Some(line + 187 * MIB), None::<fn()>).unwrap();
+        assert!(a >= pool, "turn 2 step 3 must keep the tail: {a} vs {pool}");
+        drop(pending);
+        set_test_host_anon(0);
+    }
+
+    #[test]
+    fn fix3b_turn3_pending_materializes_and_keeps_the_tail() {
+        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        let mut g = Governor::new(6 * GIB, 0, false);
+        g.floor = 3_500_000_000;
+        g.set_world(2);
+        g.set_kv_pool_guard(true);
+        let line = g.floor + RESERVE;
+        let pool = 866_022_400u64 + 36 * MIB;
+        set_test_host_anon(830 * MIB);
+        let pending = TransientGuard::begin(486 * MIB);
+        // step 1: host_anon 830 MB, head +566 MB
+        let a = g.poll_with_nodes(pool, None, &[], || Some(line + 566 * MIB), None::<fn()>).unwrap();
+        assert!(a >= pool, "turn 3 step 1 must keep the tail: {a} vs {pool}");
+        // step 2: host_anon 1,305 MB (grown 475 MB), head +158 MB
+        set_test_host_anon(1305 * MIB);
+        g.last = None;
+        let a = g.poll_with_nodes(pool, None, &[], || Some(line + 158 * MIB), None::<fn()>).unwrap();
+        assert!(a >= pool, "turn 3 step 2 must keep the tail: {a} vs {pool}");
+        drop(pending);
+        set_test_host_anon(0);
+    }
+
+    #[test]
+    fn fix3b_ceiling_pending_forces_the_tail_eviction() {
+        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        let mut g = Governor::new(6 * GIB, 0, false);
+        g.floor = 3_500_000_000;
+        g.set_world(2);
+        g.set_kv_pool_guard(true);
+        let line = g.floor + RESERVE;
+        let pool = 866_022_400u64 + 36 * MIB;
+        set_test_host_anon(830 * MIB);
+        let pending = TransientGuard::begin(668 * MIB);
+        let a = g.poll_with_nodes(pool, None, &[], || Some(line + 245 * MIB), None::<fn()>).unwrap();
+        assert!(a < pool, "the ceiling tokenize must evict the tail: {a} vs {pool}");
+        drop(pending);
+        set_test_host_anon(0);
+    }
+
+    #[test]
+    fn fix3b_concurrent_reservations_share_the_base_and_reset() {
+        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        set_test_host_anon(830 * MIB);
+        let a = TransientGuard::begin(300 * MIB);
+        let b = TransientGuard::begin(200 * MIB);
+        assert_eq!(transient_pending(), 500 * MIB);
+        set_test_host_anon(900 * MIB);
+        assert_eq!(transient_pending(), 430 * MIB);
+        drop(b);
+        assert_eq!(transient_pending(), 230 * MIB);
+        drop(a);
+        assert_eq!(transient_pending(), 0);
+        set_test_host_anon(830 * MIB);
+        let c = TransientGuard::begin(100 * MIB);
+        assert_eq!(transient_pending(), 100 * MIB);
+        drop(c);
+        assert_eq!(transient_pending(), 0);
+        set_test_host_anon(0);
+    }
+
+    #[test]
+    fn fix3b_stock_and_tp1_keep_the_setpoint() {
+        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        set_test_host_anon(830 * MIB);
+        let pending = TransientGuard::begin(486 * MIB);
+        let mut g = Governor::new(6 * GIB, 0, false);
+        g.floor = 3_500_000_000;
+        g.set_world(1);
+        g.set_kv_pool_guard(true);
+        g.set_graphs_on(true);
+        set_active_lanes(4);
+        let pool = 866_022_400u64;
+        let line = g.floor + RESERVE;
+        let a = g.poll_with_nodes(pool, None, &[], || Some(line + 187 * MIB), None::<fn()>).unwrap();
+        assert_eq!(a, pool_allowance(pool, line + 187 * MIB, g.floor, g.reserve + 486 * MIB, g.max));
+        g.set_world(2);
+        g.set_kv_pool_guard(false);
+        g.last = None;
+        let a = g.poll_with_nodes(pool, None, &[], || Some(line + 187 * MIB), None::<fn()>).unwrap();
+        assert_eq!(a, pool_allowance(pool, line + 187 * MIB, g.floor, g.reserve + 486 * MIB, g.max));
+        drop(pending);
+        set_active_lanes(0);
+        set_test_host_anon(0);
     }
 }
