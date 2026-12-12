@@ -2105,7 +2105,10 @@ impl Forward for TpForward<'_, '_> {
 
     fn restore_spilled(&mut self, lane: usize, key: u64) -> Result<Option<usize>> {
         let d = self.op(Op::RestoreSpill { lane, key }, None)?;
-        Ok(if d.spill_ok == 1 { Some(d.restore_pos) } else { None })
+        if d.spill_ok == 1 {
+            crate::reprintln!("dsv41 kv spill: restored {key:016x} at {} into lane {lane} on every rank", d.restore_pos);
+            Ok(Some(d.restore_pos))
+        } else { Ok(None) }
     }
 
     fn can_resume_disk(&self, state_pos: usize, tail: bool, at: usize, prompt_len: usize) -> Result<()> {

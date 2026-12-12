@@ -524,6 +524,17 @@ pub struct SpillIo {
 impl SpillIo {
     pub fn new(dev: Arc<cudarc::driver::CudaDevice>, dir: PathBuf, bounce: usize, lanes: usize) -> Result<SpillIo> {
         std::fs::create_dir_all(&dir).with_context(|| format!("KV spill: create {}", dir.display()))?;
+        // Leg SPILL1: a restart starts from an EMPTY tier. The head's index lives in RAM, so files from a previous
+        // boot would be unaccounted and could push the disk past the quota; every rank sweeps its own directory.
+        // (A boot scan that rebuilds the index from the self-describing headers is a phase-2 option.)
+        let mut swept = 0usize;
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|x| x.to_str()) == Some("kv") && std::fs::remove_file(&p).is_ok() { swept += 1; }
+            }
+        }
+        if swept > 0 { crate::reprintln!("dsv41 kv spill: swept {swept} file(s) from {} (the tier starts empty)", dir.display()); }
         let bounce = bounce.clamp(BLOCK, MAX_BOUNCE);
         let (tx, rx) = std::sync::mpsc::channel::<Job>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
