@@ -255,6 +255,7 @@ impl TpModel<'_> {
             let n = rows.unwrap_or(0) as u64;
             super::mem::trace(self, "graph-capture-before", n);
             let tab = match rows { Some(r) => Some(self.graph_tables(r)?), None => None };
+            super::mem::trace(self, "graph-tables-after", n);
             self.f.g.sync()?;
             self.gtab = tab;
             self.gm = rows.is_some();
@@ -287,6 +288,9 @@ impl TpModel<'_> {
             gr.captures += 1;
             super::metrics::graph_capture();
             super::mem::trace(self, "graph-instantiate-after", n);
+            // The host-side decode / graph preparation of a big context is a per-rank transient (~1 KB per prompt
+            // token, measured on both ranks); return its heap pages now instead of waiting for the 1 Hz upkeep trim.
+            super::mem::host_trim();
         }
         // leg PG1: a rows-keyed call replays with this call's segmentation (its tables rewritten before the launch)
         if self.rk.live {

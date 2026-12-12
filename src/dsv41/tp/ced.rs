@@ -885,7 +885,10 @@ impl TpModel<'_> {
             srcs.push((s, n, kv, iq, is_, front));
         }
         super::mem::trace(self, "snapshot-alloc-before", off as u64);
+        let avail_before = super::mem::avail().unwrap_or(0);
         let mem = g.buf(off)?;
+        let avail_after = super::mem::avail().unwrap_or(0);
+        if self.rank == 0 { super::mem::note_snap_cost(off as u64, avail_before, avail_after); }
         super::mem::trace(self, "snapshot-alloc-after", off as u64);
         let base = mem.ptr();
         for (w, &(q, sc)) in ln.win.iter().zip(&rings) {

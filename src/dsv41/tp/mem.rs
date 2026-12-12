@@ -42,8 +42,14 @@ pub const PROCESS_EST: u64 = 1280 * MIB;
 pub const SPEC_EST: u64 = 48 * MIB;
 /// What the governor keeps free above the memwatch floor besides one prefix state.
 pub const RESERVE: u64 = 3 * GIB / 2;
-/// Extra headroom for observed host and graph transients between pooled serving samples.
-const SHARED_KV_TRANSIENT_RESERVE: u64 = 256 * MIB;
+/// Host transient bytes per prompt token at decode start: the per-rank host-side decode / graph preparation of a big
+/// context (measured 817 B/token on the 3-turn 969,795-token trial and 1082 B/token on the 369,888-token fit-mix
+/// request; 1050 covers both while keeping the prompt-end tail affordable).
+pub const TOK_TRANSIENT_PER_TOKEN: u64 = 1050;
+/// Snapshots at least this large trim the host heap and the pool's slack before allocating.
+const SNAP_TRIM_MIN: u64 = 64 * MIB;
+/// Charge factor for a snapshot allocation, in milli-units: measured 1.02x steady-state and 1.61x worst case.
+static SNAP_COST_MILLI: AtomicU64 = AtomicU64::new(1600);
 /// The Engram row cache's smallest size the fit caps it to.
 pub const CACHE_FLOOR_MIB: u64 = 512;
 
@@ -200,6 +206,11 @@ pub fn trim(dev: &cudarc::driver::CudaDevice) {
     TRIMS.fetch_add(1, Relaxed);
 }
 
+/// Return the host heap's free pages to the box without touching the device. The host-side decode / graph
+/// preparation of a big context is dropped after the capture; its heap would otherwise stay resident until the next
+/// 1 Hz upkeep trim.
+pub fn host_trim() { crate::uma_mem::trim_host(); }
+
 // ---------------------------------------------------------------------------------------------------------------------
 // the ledger
 // ---------------------------------------------------------------------------------------------------------------------
@@ -326,6 +337,19 @@ fn pool_allowance_headroom(pool_bytes: u64, free: i128, reserve: u64, max: u64) 
     (pool_bytes as i128 + free - reserve as i128).clamp(0, max as i128) as u64
 }
 
+/// Record one snapshot's measured MemAvailable cost (head rank only) and adapt the charge factor: the driver pool
+/// rounds the request to 32 MiB segments and can add a one-off driver-side residual, so the nominal bytes underprice
+/// the allocation. The EWMA starts at the measured worst case (1.6x) and settles toward the steady state (1.02x).
+pub fn note_snap_cost(bytes: u64, before: u64, after: u64) {
+    if bytes < SNAP_TRIM_MIN || before <= after { return; }
+    let milli = ((before - after).saturating_mul(1000) / bytes).clamp(1000, 2000);
+    let old = SNAP_COST_MILLI.load(Relaxed);
+    SNAP_COST_MILLI.store(((old + milli) / 2).max(1050), Relaxed);
+}
+
+/// The snapshot charge factor in milli-units (tests and `/metrics` diagnostics).
+pub fn snap_cost_milli() -> u64 { SNAP_COST_MILLI.load(Relaxed) }
+
 /// Check the rank's actual headroom before committing the physical pages and again after boot.
 /// A precommitted page belongs to this pool even when it is unmapped, and is already charged in MemAvailable.
 pub(crate) fn pool_kv_boot_guard(pending_bytes: u64) -> Result<()> {
@@ -395,9 +419,7 @@ impl Governor {
 
     pub(crate) fn set_kv_pool_guard(&mut self, enabled: bool) { self.kv_pool_guard = enabled; }
 
-    pub(super) fn reserve_bytes(&self) -> u64 {
-        self.reserve + if self.kv_pool_guard { SHARED_KV_TRANSIENT_RESERVE } else { 0 }
-    }
+    pub(super) fn reserve_bytes(&self) -> u64 { self.reserve }
 
     /// Whether the 250 ms sample is due (the caller sends one memory probe before polling).
     pub fn sample_due(&self) -> bool { self.last.map_or(true, |t| t.elapsed() >= self.every) }
@@ -493,19 +515,30 @@ impl Governor {
         Some(al)
     }
 
-    /// The opt-in's copy limit. Charge both host token histories, VL types and margin for
-    /// allocator granularity and bookkeeping in addition to the snapshot's device bytes.
+    /// The snapshot's copy limit. Price the measured allocation cost (the driver pool rounds to 32 MiB segments and
+    /// can add a one-off driver-side residual: measured 1.02x steady-state, 1.61x worst case), reserve the host
+    /// transient of the prompt's decode start (~1 KB per token, measured on every rank), and trim the host heap and
+    /// the pool's slack before a large allocation so its dip stays above floor + reserve.
     pub(crate) fn snapshot_budget(&mut self, pool_bytes: u64, pos: usize, bytes: u64,
                                  mut read: impl FnMut() -> Option<u64>, reclaim: impl FnOnce()) -> Option<u64> {
         if self.reserve_snap && !self.kv_pool_guard { return None; }
-        let Some(free) = read() else { return Some(0); };
+        let Some(mut free) = read() else { return Some(0); };
+        let mut reclaim = Some(reclaim);
+        if bytes >= SNAP_TRIM_MIN {
+            if let Some(after) = self.reclaim_and_read(free, || read(), reclaim.take().expect("one reclaim")) {
+                free = after;
+            }
+        }
         let overhead = pos as u64 * 9 + 32 * MIB;
-        let reserve = self.reserve_bytes() + overhead;
+        let host_reserve = (pos as u64).saturating_mul(TOK_TRANSIENT_PER_TOKEN);
+        let reserve = self.reserve_bytes() + overhead + host_reserve;
         let nodes = self.node_samples();
-        let budget = self.allowance(pool_bytes, free, &nodes, reserve);
+        let ratio = SNAP_COST_MILLI.load(Relaxed);
+        let extra = bytes.saturating_mul(ratio.saturating_sub(1000)) / 1000;
+        let budget = self.allowance(pool_bytes, free, &nodes, reserve).saturating_sub(extra);
         if budget >= bytes { return Some(budget); }
-        let after = self.reclaim_and_read(free, read, reclaim);
-        Some(after.map_or(0, |a| self.allowance(pool_bytes, a, &nodes, reserve)))
+        let after = reclaim.take().and_then(|r| self.reclaim_and_read(free, || read(), r));
+        Some(after.map_or(0, |a| self.allowance(pool_bytes, a, &nodes, reserve).saturating_sub(extra)))
     }
 
     fn reclaim_and_read(&mut self, before: u64, read: impl FnOnce() -> Option<u64>,
@@ -715,7 +748,7 @@ mod tests {
         let head = floor + RESERVE + GIB;
         let prev = 32 * MIB;
         assert_eq!(g.poll_with_nodes(prev, Some(0), &[Some((node, floor))], || Some(head), None::<fn()>),
-                   Some(prev + 44 * MIB));
+                   Some(prev + 300 * MIB));
         assert_eq!(g.poll_with_nodes(prev, Some(0), &[None], || Some(head), None::<fn()>), Some(0));
         assert_eq!(g.poll_with_nodes(prev, Some(0), &[Some((node, floor))], || None, None::<fn()>), Some(0));
 
@@ -723,7 +756,7 @@ mod tests {
         let prev = 2 * GIB;
         let node = floor - 64 * MIB;
         assert_eq!(g.poll_with_nodes(prev, Some(0), &[Some((node, floor))], || Some(head), None::<fn()>),
-                   Some(prev - RESERVE - SHARED_KV_TRANSIENT_RESERVE - 64 * MIB));
+                   Some(prev - RESERVE - 64 * MIB));
     }
 
     #[test]
@@ -732,5 +765,74 @@ mod tests {
         assert!(g.trim_due(true, None));
         assert!(!g.trim_due(true, None), "at most once a second");
         assert!(!g.trim_due(false, Some(Duration::from_secs(120))));
+    }
+
+    static SNAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn dsv41_mem1_note_snap_cost_adapts_to_the_measured_delta() {
+        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        SNAP_COST_MILLI.store(1600, Relaxed);
+        // the 12:51:54 outlier: 866,022,400 B request cost 1,392,066,560 B of MemAvailable (1.61x)
+        note_snap_cost(866_022_400, 6_143_045_632, 4_750_979_072);
+        assert!((1600..=1610).contains(&snap_cost_milli()), "the outlier keeps the initial worst-case charge: {}",
+                snap_cost_milli());
+        // the steady state: the same request at 12:51:56 cost 885,858,304 B (1.02x)
+        note_snap_cost(866_041_600, 7_207_280_640, 6_321_422_336);
+        assert!(snap_cost_milli() < 1600 && snap_cost_milli() >= 1050, "{}", snap_cost_milli());
+    }
+
+    #[test]
+    fn dsv41_mem1_snapshot_budget_reserves_the_prompt_host_transient() {
+        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        let mut g = Governor::new(6 * GIB, 0, true);
+        g.floor = 3_500_000_000;
+        g.set_world(1);
+        g.set_kv_pool_guard(true);
+        SNAP_COST_MILLI.store(1000, Relaxed);
+        let (bytes, pool, free) = (866_022_400u64, 1_183_206_144u64, 6_143_045_632u64);
+        let pos = 969_774usize;
+        let with = g.snapshot_budget(pool, pos, bytes, || Some(free), || {}).unwrap();
+        let without = g.snapshot_budget(pool, 0, bytes, || Some(free), || {}).unwrap();
+        assert_eq!(without.saturating_sub(with), pos as u64 * (TOK_TRANSIENT_PER_TOKEN + 9),
+                   "the host reserve and the per-token overhead are charged: {without} vs {with}");
+    }
+
+    #[test]
+    fn dsv41_mem1_snapshot_budget_trims_before_a_large_snapshot() {
+        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        let mut g = Governor::new(6 * GIB, 0, true);
+        g.floor = 3_500_000_000;
+        g.set_world(1);
+        g.set_kv_pool_guard(true);
+        SNAP_COST_MILLI.store(1000, Relaxed);
+        let (bytes, pool) = (866_022_400u64, 1_183_206_144u64);
+        let mut trims = 0;
+        let mut reads = [6_143_045_632u64, 6_702_000_000u64].into_iter();
+        let b = g.snapshot_budget(pool, 969_774, bytes, || reads.next(), || trims += 1).unwrap();
+        assert_eq!(trims, 1, "a large snapshot trims before allocating");
+        let host = 969_774u64 * TOK_TRANSIENT_PER_TOKEN;
+        let expect = pool_allowance_headroom(pool, (6_702_000_000u64 - g.floor) as i128,
+                                             g.reserve + host + 969_774 * 9 + 32 * MIB, g.max);
+        assert_eq!(b, expect, "the budget uses the post-trim MemAvailable");
+    }
+
+    #[test]
+    fn dsv41_mem1_snapshot_budget_host_reserve_follows_the_tightest_rank() {
+        let _g = SNAP_TEST_LOCK.lock().unwrap();
+        let mut g = Governor::new(6 * GIB, 0, true);
+        g.floor = 3_500_000_000;
+        g.set_world(2);
+        g.set_kv_pool_guard(true);
+        SNAP_COST_MILLI.store(1000, Relaxed);
+        let seq = next_probe_seq();
+        set_node_sample(1, pack_node_mem_kv(20_000_000_000, g.floor), seq);
+        let (bytes, pool, head) = (866_022_400u64, 1_183_206_144u64, 6_143_045_632u64);
+        let pos = 969_774usize;
+        let b = g.snapshot_budget(pool, pos, bytes, || Some(head), || {}).unwrap();
+        let host = pos as u64 * TOK_TRANSIENT_PER_TOKEN;
+        let expect = pool_allowance_headroom(pool, (head - g.floor) as i128,
+                                             g.reserve + host + pos as u64 * 9 + 32 * MIB, g.max);
+        assert_eq!(b, expect, "the host reserve is charged against the tightest rank");
     }
 }
