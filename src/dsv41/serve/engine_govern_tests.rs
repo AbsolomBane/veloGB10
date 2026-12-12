@@ -118,11 +118,13 @@ impl Forward for ForwardStub {
         }
         self.samples.pop_front().flatten()
     }
-    fn prefix_snapshot_budget(&mut self, pool_bytes: u64, pos: usize, bytes: u64) -> Option<u64> {
+    fn prefix_snapshot_budget(&mut self, pool_bytes: u64, pos: usize, bytes: u64, _lanes: usize) -> Option<u64> {
         let m = self.memory.as_mut()?;
         let available = m.available();
         let samples = &mut m.copy_samples;
-        m.governor.snapshot_budget(pool_bytes, pos, bytes, || samples.pop_front().unwrap_or(Some(available)), || {})
+        // The engine tests exercise the snapshot/eviction logic with the nominal charge and no host reserve;
+        // the new pricing is covered by the mem.rs tests.
+        m.governor.snapshot_budget(pool_bytes, pos, bytes, 0, 1000, || samples.pop_front().unwrap_or(Some(available)), || {})
     }
     fn flush_frees(&mut self) -> anyhow::Result<()> {
         self.flushes += 1;
@@ -222,7 +224,7 @@ fn long_repeat_recaptures_a_tail_when_the_measured_allowance_recovers() {
     let mut fwd = ForwardStub::long_tp();
     let mut pool = PrefixPool::new(RECOVERED, MIN_KEEP);
     let prompt = vec![42; LONG];
-    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true).unwrap().is_some());
+    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1).unwrap().is_some());
     assert_eq!(admit_cached(&mut fwd, &mut pool, prompt.clone()), LONG - 1);
 
     // Pressure was sampled during the hit. It is safe to evict the restored copy from the pool.
@@ -233,11 +235,11 @@ fn long_repeat_recaptures_a_tail_when_the_measured_allowance_recovers() {
     // The last prefill call finished before the normal governor tick. A fresh reading can admit
     // a new prompt-end snapshot. Without the retry, prepare_insert refuses it under the stale cap.
     fwd.tail_allowance = Some(RECOVERED);
-    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true).unwrap().is_some());
+    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1).unwrap().is_some());
     assert_eq!(admit_cached(&mut fwd, &mut pool, prompt.clone()), LONG - 1);
 
     // The same prompt with its tail still present is a duplicate, even with no room for a second copy.
-    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true).unwrap().is_none());
+    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1).unwrap().is_none());
     assert_eq!(fwd.captured, [LONG, LONG]);
 }
 
@@ -255,7 +257,7 @@ fn content_only_long_turns_roll_the_tail_between_requests_with_room_for_one() {
             govern_with(&mut fwd, &mut pool, ASKED, || panic!("TP owns its allowance"));
             fwd.tail_allowance = Some(RECOVERED);
         }
-        assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true).unwrap().is_some());
+        assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1).unwrap().is_some());
         assert_eq!(pool.positions(), [pos]);
         assert_eq!(pool.bytes(), fwd.state_bytes_for(pos, true).unwrap());
         assert!(pool.bytes() <= pool.budget());
@@ -320,11 +322,11 @@ fn rollover_prefers_the_strict_ancestor_to_an_unrelated_tail() {
     let other = vec![73; 300_000];
     let mut prompt = vec![42; LONG];
     for tokens in [&other, &prompt] {
-        assert!(take_snapshot(&mut fwd, &mut pool, 0, tokens, &[], true, true).unwrap().is_some());
+        assert!(take_snapshot(&mut fwd, &mut pool, 0, tokens, &[], true, true, 1).unwrap().is_some());
     }
     prompt.push(84);
     assert_eq!(admit_cached(&mut fwd, &mut pool, prompt.clone()), LONG);
-    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true).unwrap().is_some());
+    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1).unwrap().is_some());
     assert_eq!(pool.positions(), [300_000, LONG + 1]);
     assert_eq!(pool.tail_evictions, 1);
     assert_eq!(fwd.flushes, 1, "the old tail must be freed before capture");
@@ -336,13 +338,13 @@ fn tp2_970k_repeated_prompt_keeps_the_tail_after_the_hit() {
     let mut pool = PrefixPool::new(ASKED, MIN_KEEP);
     let prompt = vec![42; LONG];
     govern_with(&mut fwd, &mut pool, ASKED, || panic!("TP owns its allowance"));
-    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true).unwrap().is_some());
+    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1).unwrap().is_some());
     assert_eq!(admit_cached(&mut fwd, &mut pool, prompt.clone()), LONG - 1);
 
     fwd.memory.as_mut().unwrap().empty_available = EMPTY_AFTER_DRIFT;
     govern_with(&mut fwd, &mut pool, ASKED, || panic!("TP owns its allowance"));
     assert_eq!(admit_cached(&mut fwd, &mut pool, prompt.clone()), LONG - 1);
-    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true).unwrap().is_none());
+    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1).unwrap().is_none());
     assert_eq!(fwd.captured, [LONG]);
 }
 
@@ -359,7 +361,7 @@ fn tp2_970k_three_turn_chat_every_turn_cached() {
             // TP has not polled again. Its live copy limit still has to recycle the existing tail.
             fwd.memory.as_mut().unwrap().empty_available = EMPTY_AFTER_DRIFT;
         }
-        assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true).unwrap().is_some());
+        assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1).unwrap().is_some());
         assert_eq!(pool.positions(), [pos]);
         assert!(fwd.memory.as_ref().unwrap().available() >= OPERATOR_FLOOR + mem::RESERVE);
         if turn > 0 {
@@ -376,8 +378,8 @@ fn tp2_live_snapshot_guard_rechecks_after_eviction_and_refuses_missing_samples()
     let mut pool = PrefixPool::new(ASKED, MIN_KEEP);
     let mut prompt = vec![42; LONG];
     fwd.memory.as_mut().unwrap().copy_samples.push_back(None);
-    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true).unwrap().is_none());
-    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true).unwrap().is_some());
+    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1).unwrap().is_none());
+    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1).unwrap().is_some());
     prompt.extend([50; 21]);
 
     // The projected budget permits replacement. The physically available bytes after the free and
@@ -385,7 +387,7 @@ fn tp2_live_snapshot_guard_rechecks_after_eviction_and_refuses_missing_samples()
     let m = fwd.memory.as_mut().unwrap();
     m.empty_available = EMPTY_AFTER_DRIFT;
     m.copy_samples.extend([Some(m.available()), Some(5_620_000_000), Some(5_620_000_000)]);
-    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true).unwrap().is_none());
+    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1).unwrap().is_none());
     assert_eq!(fwd.flushes, 1);
     assert_eq!(fwd.captured, [LONG]);
 }

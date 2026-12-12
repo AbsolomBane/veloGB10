@@ -571,6 +571,7 @@ fn take_snapshot(
     spans: &[crate::dsv41::vision::preproc::ImageSpanKey],
     is_tail: bool,
     is_full: bool,
+    active: usize,
 ) -> anyhow::Result<Option<u64>> {
     let pos = tokens.len();
     let min_pos = if is_tail { super::prefix::TAIL_MIN_POS } else { super::prefix::BLOCK };
@@ -582,7 +583,7 @@ fn take_snapshot(
             apply_governed_budget(fwd, pool, a);
         }
     }
-    let live_budget = fwd.prefix_snapshot_budget(pool.bytes(), pos, est);
+    let live_budget = fwd.prefix_snapshot_budget(pool.bytes(), pos, est, active);
     if live_budget.is_some_and(|budget| est == 0 || est > budget) { return Ok(None); }
     let budget = live_budget.map_or(pool.budget(), |live| live.min(pool.budget()));
     let (ev0, len0) = (pool.evictions, pool.len());
@@ -594,7 +595,7 @@ fn take_snapshot(
         fwd.flush_frees()?;
     }
     // The projected budget could count evicted bytes still retained by the driver.
-    if live_budget.is_some() && fwd.prefix_snapshot_budget(0, pos, est).unwrap_or(0) < est {
+    if live_budget.is_some() && fwd.prefix_snapshot_budget(0, pos, est, active).unwrap_or(0) < est {
         return Ok(None);
     }
     let snap = fwd.snapshot(li, pos)?;
@@ -762,6 +763,7 @@ fn prefill_batch_lanes(
     lanes: &mut [Option<Lane>],
     batch: &[usize],
 ) -> anyhow::Result<()> {
+    let active = lanes.iter().filter(|l| l.is_some()).count();
     let outs = {
         let items: Vec<PrefillItem<'_>> = batch.iter().map(|&li| {
             let l = lanes[li].as_ref().expect("lane");
@@ -779,7 +781,7 @@ fn prefill_batch_lanes(
         if l.plan.contains(&plen) {
             let is_tail = fwd.has_tail_snaps();
             if let Some(pool) = pool.as_deref_mut() {
-                if let Some(id) = take_snapshot(fwd, pool, li, &l.job.prompt[..plen], &l.job.image_spans, is_tail, true)? {
+                if let Some(id) = take_snapshot(fwd, pool, li, &l.job.prompt[..plen], &l.job.image_spans, is_tail, true, active)? {
                     if !is_tail { l.mid_snaps.push(id); }
                 }
                 if is_tail && !l.mid_snaps.is_empty() && pool.bytes().saturating_mul(2) > pool.budget() {
@@ -858,6 +860,7 @@ fn start_ready_lanes(fwd: &mut dyn Forward, mut pool: Option<&mut PrefixPool>, c
 }
 
 fn prefill_chunk(fwd: &mut dyn Forward, pool: Option<&mut PrefixPool>, cfg: &EngineCfg, lanes: &mut [Option<Lane>], li: usize, defer_start: bool) -> anyhow::Result<Option<Finish>> {
+    let active = lanes.iter().filter(|l| l.is_some()).count();
     let n_decoding = lanes.iter().enumerate()
         .filter(|&(i, l)| i != li && l.as_ref().is_some_and(|l| l.pf_next >= l.job.prompt.len() && !l.need_start))
         .count();
@@ -886,7 +889,7 @@ fn prefill_chunk(fwd: &mut dyn Forward, pool: Option<&mut PrefixPool>, cfg: &Eng
         if let Some(pool) = pool {
             let mut captured_tail = false;
             if end == plen || !l.job.image_spans.is_empty() || keep_mid_checkpoint(fwd, pool, end, plen) {
-                if let Some(id) = take_snapshot(fwd, pool, li, &l.job.prompt[..end], &l.job.image_spans, is_tail, is_full)? {
+                if let Some(id) = take_snapshot(fwd, pool, li, &l.job.prompt[..end], &l.job.image_spans, is_tail, is_full, active)? {
                     if is_tail { captured_tail = true; } else { l.mid_snaps.push(id); }
                 }
             }
@@ -1047,7 +1050,7 @@ fn end(fwd: &mut dyn Forward, pool: Option<&mut PrefixPool>, li: usize, slot: &m
     let Some(l) = slot.as_ref() else { return true };
     if let Some(pool) = pool {
         if l.pos > l.job.prompt.len() && l.pos >= super::prefix::BLOCK && l.prov.is_none() {
-            let _ = take_snapshot(fwd, pool, li, &l.fed, &l.job.image_spans, false, true);
+            let _ = take_snapshot(fwd, pool, li, &l.fed, &l.job.image_spans, false, true, 1);
         }
     }
     let _ = l.job.tx.send(Out::Done { finish: f, prompt_tokens: l.job.prompt.len(), completion_tokens: l.gen });
@@ -1108,7 +1111,7 @@ fn end_rounds(fwd: &mut dyn Forward, pool: Option<&mut PrefixPool>, li: usize, s
                 if ready {
                     let mut fed = l.job.prompt.clone();
                     fed.extend_from_slice(&l.history[..g - 1]);
-                    let _ = take_snapshot(fwd, pool, li, &fed, &l.job.image_spans, false, true);
+                    let _ = take_snapshot(fwd, pool, li, &fed, &l.job.image_spans, false, true, 1);
                 }
             }
         }

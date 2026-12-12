@@ -20,6 +20,7 @@
 //!   prefix state of the longest context (the snapshot is copied before the pool decides whether it keeps it).
 
 use super::fwd::{TpLayer, TpModel, HEAD_MAX};
+use crate::copy_span::copy_index_bytes_per_lane;
 use crate::dsv41::config::Dsv41Config;
 use crate::dsv41::weights::{BackendKind, DenseWeight};
 use anyhow::{ensure, Context, Result};
@@ -42,10 +43,10 @@ pub const PROCESS_EST: u64 = 1280 * MIB;
 pub const SPEC_EST: u64 = 48 * MIB;
 /// What the governor keeps free above the memwatch floor besides one prefix state.
 pub const RESERVE: u64 = 3 * GIB / 2;
-/// Host transient bytes per prompt token at decode start: the per-rank host-side decode / graph preparation of a big
-/// context (measured 817 B/token on the 3-turn 969,795-token trial and 1082 B/token on the 369,888-token fit-mix
-/// request; 1050 covers both while keeping the prompt-end tail affordable).
-pub const TOK_TRANSIENT_PER_TOKEN: u64 = 1050;
+/// The per-token host copies a lane keeps at decode start: the full context, the lane history and the pool's
+/// Entry.tokens (~4 B each), plus the sync's temporary full vector. The CopySpan index itself is bounded to the recent
+/// window and charged per active lane by `copy_index_bytes_per_lane`.
+pub const HOST_COPY_BYTES_PER_TOKEN: u64 = 16;
 /// Snapshots at least this large trim the host heap and the pool's slack before allocating.
 const SNAP_TRIM_MIN: u64 = 64 * MIB;
 /// Charge factor for a snapshot allocation, in milli-units: measured 1.02x steady-state and 1.61x worst case.
@@ -517,10 +518,11 @@ impl Governor {
 
     /// The snapshot's copy limit. Price the measured allocation cost (the driver pool rounds to 32 MiB segments and
     /// can add a one-off driver-side residual: measured 1.02x steady-state, 1.61x worst case), reserve the host
-    /// transient of the prompt's decode start (~1 KB per token, measured on every rank), and trim the host heap and
-    /// the pool's slack before a large allocation so its dip stays above floor + reserve.
-    pub(crate) fn snapshot_budget(&mut self, pool_bytes: u64, pos: usize, bytes: u64,
-                                 mut read: impl FnMut() -> Option<u64>, reclaim: impl FnOnce()) -> Option<u64> {
+    /// transient of the prompt's decode start (the bounded CopySpan index per active lane plus the per-token host
+    /// copies, measured on every rank), and trim the host heap and the pool's slack before a large allocation so its
+    /// dip stays above floor + reserve.
+    pub(crate) fn snapshot_budget(&mut self, pool_bytes: u64, pos: usize, bytes: u64, lanes: usize,
+                                 ratio_milli: u64, mut read: impl FnMut() -> Option<u64>, reclaim: impl FnOnce()) -> Option<u64> {
         if self.reserve_snap && !self.kv_pool_guard { return None; }
         let Some(mut free) = read() else { return Some(0); };
         let mut reclaim = Some(reclaim);
@@ -530,11 +532,11 @@ impl Governor {
             }
         }
         let overhead = pos as u64 * 9 + 32 * MIB;
-        let host_reserve = (pos as u64).saturating_mul(TOK_TRANSIENT_PER_TOKEN);
+        let host_reserve = copy_index_bytes_per_lane().saturating_mul(lanes as u64)
+            .saturating_add((pos as u64).saturating_mul(HOST_COPY_BYTES_PER_TOKEN));
         let reserve = self.reserve_bytes() + overhead + host_reserve;
         let nodes = self.node_samples();
-        let ratio = SNAP_COST_MILLI.load(Relaxed);
-        let extra = bytes.saturating_mul(ratio.saturating_sub(1000)) / 1000;
+        let extra = bytes.saturating_mul(ratio_milli.saturating_sub(1000)) / 1000;
         let budget = self.allowance(pool_bytes, free, &nodes, reserve).saturating_sub(extra);
         if budget >= bytes { return Some(budget); }
         let after = reclaim.take().and_then(|r| self.reclaim_and_read(free, || read(), r));
@@ -792,10 +794,10 @@ mod tests {
         SNAP_COST_MILLI.store(1000, Relaxed);
         let (bytes, pool, free) = (866_022_400u64, 1_183_206_144u64, 6_143_045_632u64);
         let pos = 969_774usize;
-        let with = g.snapshot_budget(pool, pos, bytes, || Some(free), || {}).unwrap();
-        let without = g.snapshot_budget(pool, 0, bytes, || Some(free), || {}).unwrap();
-        assert_eq!(without.saturating_sub(with), pos as u64 * (TOK_TRANSIENT_PER_TOKEN + 9),
-                   "the host reserve and the per-token overhead are charged: {without} vs {with}");
+        let with = g.snapshot_budget(pool, pos, bytes, 1, 1000, || Some(free), || {}).unwrap();
+        let without = g.snapshot_budget(pool, 0, bytes, 1, 1000, || Some(free), || {}).unwrap();
+        assert_eq!(without.saturating_sub(with), pos as u64 * (HOST_COPY_BYTES_PER_TOKEN + 9),
+                   "the per-token host copies and the per-token overhead are charged: {without} vs {with}");
     }
 
     #[test]
@@ -809,9 +811,9 @@ mod tests {
         let (bytes, pool) = (866_022_400u64, 1_183_206_144u64);
         let mut trims = 0;
         let mut reads = [6_143_045_632u64, 6_702_000_000u64].into_iter();
-        let b = g.snapshot_budget(pool, 969_774, bytes, || reads.next(), || trims += 1).unwrap();
+        let b = g.snapshot_budget(pool, 969_774, bytes, 1, 1000, || reads.next(), || trims += 1).unwrap();
         assert_eq!(trims, 1, "a large snapshot trims before allocating");
-        let host = 969_774u64 * TOK_TRANSIENT_PER_TOKEN;
+        let host = copy_index_bytes_per_lane() + 969_774u64 * HOST_COPY_BYTES_PER_TOKEN;
         let expect = pool_allowance_headroom(pool, (6_702_000_000u64 - g.floor) as i128,
                                              g.reserve + host + 969_774 * 9 + 32 * MIB, g.max);
         assert_eq!(b, expect, "the budget uses the post-trim MemAvailable");
@@ -829,8 +831,8 @@ mod tests {
         set_node_sample(1, pack_node_mem_kv(20_000_000_000, g.floor), seq);
         let (bytes, pool, head) = (866_022_400u64, 1_183_206_144u64, 6_143_045_632u64);
         let pos = 969_774usize;
-        let b = g.snapshot_budget(pool, pos, bytes, || Some(head), || {}).unwrap();
-        let host = pos as u64 * TOK_TRANSIENT_PER_TOKEN;
+        let b = g.snapshot_budget(pool, pos, bytes, 1, 1000, || Some(head), || {}).unwrap();
+        let host = copy_index_bytes_per_lane() + pos as u64 * HOST_COPY_BYTES_PER_TOKEN;
         let expect = pool_allowance_headroom(pool, (head - g.floor) as i128,
                                              g.reserve + host + pos as u64 * 9 + 32 * MIB, g.max);
         assert_eq!(b, expect, "the host reserve is charged against the tightest rank");

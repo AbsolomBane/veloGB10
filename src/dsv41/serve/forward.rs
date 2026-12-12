@@ -172,7 +172,7 @@ pub trait Forward {
     fn refresh_prefix_tail_allowance(&mut self, _pool_bytes: u64, _tail_bytes: u64) -> Option<u64> { None }
     /// Live byte limit for a pending snapshot, including the pool bytes that can be evicted first.
     /// Zero means refuse the copy; None keeps the ordinary reserved-snapshot policy.
-    fn prefix_snapshot_budget(&mut self, _pool_bytes: u64, _pos: usize, _bytes: u64) -> Option<u64> { None }
+    fn prefix_snapshot_budget(&mut self, _pool_bytes: u64, _pos: usize, _bytes: u64, _lanes: usize) -> Option<u64> { None }
     /// Leg MEM1: the device bytes a prefix state at `pos` positions takes (None = unknown: the engine takes it and the pool
     /// decides); the engine does not copy a state the pool has no room for.
     fn state_bytes(&self, _pos: usize) -> Option<u64> { None }

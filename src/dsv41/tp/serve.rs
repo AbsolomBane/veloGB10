@@ -1677,7 +1677,7 @@ impl Forward for TpForward<'_, '_> {
         g.poll(pool_bytes, Some(tail_bytes), Some(|| s.upkeep(Some(std::time::Duration::ZERO))))
     }
 
-    fn prefix_snapshot_budget(&mut self, pool_bytes: u64, pos: usize, bytes: u64) -> Option<u64> {
+    fn prefix_snapshot_budget(&mut self, pool_bytes: u64, pos: usize, bytes: u64, lanes: usize) -> Option<u64> {
         let pooled = self.kv_pool_enabled();
         if self.reserve_snap && !pooled { return None; }
         if self.dead { return Some(0); }
@@ -1685,7 +1685,8 @@ impl Forward for TpForward<'_, '_> {
         if pooled && self.op(Op::MemProbe, None).is_err() { return Some(0); }
         let Some(g) = self.gov.as_mut() else { return Some(0); };
         let s = &mut self.s;
-        g.snapshot_budget(pool_bytes, pos, bytes, super::mem::avail, || s.upkeep(Some(std::time::Duration::ZERO)))
+        g.snapshot_budget(pool_bytes, pos, bytes, lanes, super::mem::snap_cost_milli(), super::mem::avail,
+                          || s.upkeep(Some(std::time::Duration::ZERO)))
     }
 
     fn state_bytes(&self, pos: usize) -> Option<u64> { Some(super::mem::snap_bytes(self.s.m.cfg, pos)) }
