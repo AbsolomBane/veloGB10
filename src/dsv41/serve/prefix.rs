@@ -226,11 +226,13 @@ impl PrefixPool {
         if old.snap.tail { self.tail_evictions += 1; }
     }
 
-    /// Keep a tight single lane's cold-prefill checkpoints within the space left by its prompt-end state.
+    /// Keep cold-prefill checkpoints within the space left by their prompt-end state. A large
+    /// checkpoint that would be first in line for pruning after the tail arrives can yield now.
     /// If that state cannot fit at all, keep the ordinary mid-prompt fallback.
     pub(crate) fn room_before_tail(&self, mid: u64, tail: u64) -> bool {
-        tail <= self.budget / 2 || tail > self.budget
-            || self.bytes.saturating_add(mid).saturating_add(tail) <= self.budget
+        let projected = self.bytes.saturating_add(mid).saturating_add(tail);
+        tail > self.budget || (projected <= self.budget
+            && (mid <= tail / 2 || projected <= self.budget / 2))
     }
 
     /// Leg PFX2: whether a state of `bytes` fits without evicting any `snap.tail == true` entry when `is_tail == false`,

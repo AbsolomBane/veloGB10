@@ -274,6 +274,20 @@ fn tight_tp_keeps_small_mids_and_leaves_room_for_the_prompt_tail() {
     assert!(keep_mid_checkpoint(&fwd, &pool, 524_288, LONG), "keep a fallback if the tail itself cannot fit");
 }
 
+#[test]
+fn tp2_does_not_copy_a_near_full_checkpoint_that_the_tail_would_prune() {
+    let fwd = ForwardStub::long_tp();
+    let tail_bytes = fwd.state_bytes_for(LONG, true).unwrap();
+    let near_tail = LONG - 3_120;
+    let budget = tail_bytes * 3;
+    let mut pool = PrefixPool::new(budget, MIN_KEEP);
+    assert!(keep_mid_checkpoint(&fwd, &pool, 131_072, LONG));
+    assert!(!keep_mid_checkpoint(&fwd, &pool, near_tail, LONG));
+
+    pool.set_budget(tail_bytes - 1);
+    assert!(keep_mid_checkpoint(&fwd, &pool, near_tail, LONG));
+}
+
 
 #[test]
 fn refused_long_tail_leaves_its_best_mid_checkpoint() {
