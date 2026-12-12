@@ -216,10 +216,21 @@ impl PrefixPool {
             self.entries.iter().enumerate().filter(|(_, e)| !e.snap.tail).min_by_key(|(_, e)| e.used).map(|(i, _)| i)
         };
         let Some(i) = victim else { return false };
+        self.evict_at(i);
+        true
+    }
+
+    fn evict_at(&mut self, i: usize) {
         let old = self.remove_at(i);
         self.evictions += 1;
         if old.snap.tail { self.tail_evictions += 1; }
-        true
+    }
+
+    /// Keep a tight single lane's cold-prefill checkpoints within the space left by its prompt-end state.
+    /// If that state cannot fit at all, keep the ordinary mid-prompt fallback.
+    pub(crate) fn room_before_tail(&self, mid: u64, tail: u64) -> bool {
+        tail <= self.budget / 2 || tail > self.budget
+            || self.bytes.saturating_add(mid).saturating_add(tail) <= self.budget
     }
 
     /// Leg PFX2: whether a state of `bytes` fits without evicting any `snap.tail == true` entry when `is_tail == false`,
@@ -231,8 +242,13 @@ impl PrefixPool {
     /// Leg PFX2: pre-evict entries before `Forward::snapshot` allocates on the GPU. Returns false when the state
     /// cannot be admitted (over budget, or non-tail would displace a `tail == true` entry).
     pub fn prepare_insert(&mut self, bytes: u64, is_tail: bool) -> bool {
-        if !self.room_for_kind(bytes, is_tail) { return false; }
-        while self.bytes.saturating_add(bytes) > self.budget {
+        self.prepare_insert_within(bytes, is_tail, self.budget)
+    }
+
+    fn prepare_insert_within(&mut self, bytes: u64, is_tail: bool, budget: u64) -> bool {
+        let kept_tails = if is_tail { 0 } else { self.tail_bytes };
+        if kept_tails.saturating_add(bytes) > budget { return false; }
+        while self.bytes.saturating_add(bytes) > budget {
             if !self.evict_one(is_tail) { return false; }
         }
         true
@@ -248,6 +264,13 @@ impl PrefixPool {
     /// engine skips copying a duplicate snapshot on the GPU; if a weaker state exists, drops it first so its bytes are
     /// reclaimed before checking room or evicting other entries.
     pub fn prepare_insert_for_vl(&mut self, tokens: &[u32], spans: &[ImageSpanKey], bytes: u64, is_tail: bool, is_full: bool) -> bool {
+        self.prepare_insert_vl(tokens, spans, bytes, is_tail, is_full, false, self.budget)
+    }
+
+    pub(crate) fn prepare_insert_vl(&mut self, tokens: &[u32], spans: &[ImageSpanKey], bytes: u64,
+                                    is_tail: bool, is_full: bool, prioritize_tail: bool, budget: u64) -> bool {
+        // A refused upgrade must leave an existing fallback intact.
+        if prioritize_tail && is_tail && bytes > budget { return false; }
         let pos = tokens.len();
         let min_pos = if is_tail { TAIL_MIN_POS } else { BLOCK };
         if pos < min_pos { return false; }
@@ -265,7 +288,20 @@ impl PrefixPool {
             }
             self.remove_at(i);
         }
-        self.prepare_insert(bytes, is_tail)
+        // When keeping both tails cannot fit even after discarding all mids, recycle the longest
+        // text-only ancestor first. The new state is a strict extension in the same attention mode.
+        if prioritize_tail && is_tail && spans.is_empty()
+            && self.tail_bytes.saturating_add(bytes) > budget
+        {
+            if let Some((i, _)) = self.entries.iter().enumerate()
+                .filter(|(_, e)| e.snap.tail && e.rule == rule && e.image_spans.is_empty()
+                        && e.snap.pos < pos && tokens.starts_with(&e.tokens))
+                .max_by_key(|(_, e)| e.snap.pos)
+            {
+                self.evict_at(i);
+            }
+        }
+        self.prepare_insert_within(bytes, is_tail, budget)
     }
 
     /// Keep `snap` (covering `tokens[..snap.pos]`) and return its pool entry id when kept.
