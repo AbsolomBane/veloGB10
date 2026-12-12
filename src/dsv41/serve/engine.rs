@@ -562,8 +562,15 @@ fn keep_mid_checkpoint(fwd: &dyn Forward, pool: &PrefixPool, mid: usize, prompt_
     pool.room_before_tail(mid_bytes, tail_bytes)
 }
 
-/// Leg PFX2 / VIS1: pre-evict and flush queued device frees BEFORE `fwd.snapshot` allocates on the GPU, skipping non-tail states
-/// that would displace a `tail == true` entry and skipping duplicate snapshots already covered by `(tokens, spans)`.
+/// Leg PFX4: at most this many extra evictions per refused live check (each one costs a MemProbe collective).
+const LIVE_EVICT_ROUNDS: usize = 8;
+
+/// Leg PFX2 / VIS1 / PFX4: pre-evict and flush queued device frees BEFORE `fwd.snapshot` allocates on the GPU, skipping
+/// non-tail states that would displace a `tail == true` entry and skipping duplicate snapshots already covered by
+/// `(tokens, spans)`. `protect` = this request's own fallback mids, never evicted for its tail. For a prompt-end tail
+/// (`is_tail`), when the post-eviction live check fails because the frees returned nothing (small states inside shared
+/// 32 MiB pool segments), keep evicting non-tail states -- never another lane's tail -- and re-check, bounded by
+/// `LIVE_EVICT_ROUNDS`. Every other state keeps the single live check.
 fn take_snapshot(
     fwd: &mut dyn Forward,
     pool: &mut PrefixPool,
@@ -573,10 +580,14 @@ fn take_snapshot(
     is_tail: bool,
     is_full: bool,
     active: usize,
+    protect: &[u64],
 ) -> anyhow::Result<Option<u64>> {
     let pos = tokens.len();
     let min_pos = if is_tail { super::prefix::TAIL_MIN_POS } else { super::prefix::BLOCK };
-    if pos < min_pos { return Ok(None); }
+    if pos < min_pos {
+        fwd.snapshot_refused("min-pos", 0, 0, 0, is_tail);
+        return Ok(None);
+    }
     let est = fwd.state_bytes_for(pos, is_tail).unwrap_or(0);
     let prioritize_tail = is_tail && spans.is_empty() && fwd.prioritizes_prefix_tail();
     if prioritize_tail && est > pool.budget() {
@@ -585,19 +596,48 @@ fn take_snapshot(
         }
     }
     let live_budget = fwd.prefix_snapshot_budget(pool.bytes(), pos, est, active);
-    if live_budget.is_some_and(|budget| est == 0 || est > budget) { return Ok(None); }
+    if live_budget.is_some_and(|budget| est == 0 || est > budget) {
+        let live = live_budget.unwrap_or(0);
+        fwd.snapshot_refused("live-budget", est, live, live, is_tail);
+        return Ok(None);
+    }
     let budget = live_budget.map_or(pool.budget(), |live| live.min(pool.budget()));
     let (ev0, len0) = (pool.evictions, pool.len());
-    if !pool.prepare_insert_vl(tokens, spans, est, is_tail, is_full, prioritize_tail, budget) {
-        if pool.evictions > ev0 || pool.len() < len0 { fwd.flush_frees()?; }
-        return Ok(None);
+    match pool.prepare_insert_vl(tokens, spans, est, is_tail, is_full, prioritize_tail, budget, protect) {
+        super::prefix::Prepare::Ready => {}
+        super::prefix::Prepare::Duplicate => {
+            fwd.snapshot_refused("duplicate", est, budget, budget, is_tail);
+            return Ok(None);
+        }
+        super::prefix::Prepare::Refused => {
+            if pool.evictions > ev0 || pool.len() < len0 { fwd.flush_frees()?; }
+            fwd.snapshot_refused("prepare-insert", est, budget, budget, is_tail);
+            return Ok(None);
+        }
     }
     if pool.evictions > ev0 || pool.len() < len0 {
         fwd.flush_frees()?;
     }
-    // The projected budget could count evicted bytes still retained by the driver.
-    if live_budget.is_some() && fwd.prefix_snapshot_budget(0, pos, est, active).unwrap_or(0) < est {
-        return Ok(None);
+    // The projected budget could count evicted bytes still retained by the driver. The live check asks for
+    // real free memory; when a free returns nothing, evict another non-tail state and re-check.
+    if live_budget.is_some() {
+        let mut live = fwd.prefix_snapshot_budget(0, pos, est, active).unwrap_or(0);
+        // Leg PFX4: only a prompt-end tail may keep evicting after the live check fails. Mid checkpoints and
+        // end-of-request states keep the c8d968c single check (their evictions are accounting-only).
+        if live < est && !is_tail {
+            fwd.snapshot_refused("post-eviction", est, budget, live, is_tail);
+            return Ok(None);
+        }
+        let mut rounds = 0usize;
+        while live < est {
+            if rounds >= LIVE_EVICT_ROUNDS || pool.evict_for_live(est - live, protect).is_none() {
+                fwd.snapshot_refused("post-eviction", est, budget, live, is_tail);
+                return Ok(None);
+            }
+            fwd.flush_frees()?;
+            live = fwd.prefix_snapshot_budget(0, pos, est, active).unwrap_or(0);
+            rounds += 1;
+        }
     }
     let snap = fwd.snapshot(li, pos)?;
     let id = pool.insert_id_vl(tokens, spans, snap);
@@ -782,7 +822,8 @@ fn prefill_batch_lanes(
         if l.plan.contains(&plen) {
             let is_tail = fwd.has_tail_snaps();
             if let Some(pool) = pool.as_deref_mut() {
-                if let Some(id) = take_snapshot(fwd, pool, li, &l.job.prompt[..plen], &l.job.image_spans, is_tail, true, active)? {
+                if let Some(id) = take_snapshot(fwd, pool, li, &l.job.prompt[..plen], &l.job.image_spans, is_tail, true, active,
+                                                 if is_tail { &l.mid_snaps[..] } else { &[][..] })? {
                     if !is_tail { l.mid_snaps.push(id); }
                 }
                 if is_tail && !l.mid_snaps.is_empty() && pool.bytes().saturating_mul(2) > pool.budget() {
@@ -890,7 +931,8 @@ fn prefill_chunk(fwd: &mut dyn Forward, pool: Option<&mut PrefixPool>, cfg: &Eng
         if let Some(pool) = pool {
             let mut captured_tail = false;
             if end == plen || !l.job.image_spans.is_empty() || keep_mid_checkpoint(fwd, pool, end, plen) {
-                if let Some(id) = take_snapshot(fwd, pool, li, &l.job.prompt[..end], &l.job.image_spans, is_tail, is_full, active)? {
+                if let Some(id) = take_snapshot(fwd, pool, li, &l.job.prompt[..end], &l.job.image_spans, is_tail, is_full, active,
+                                                 if is_tail { &l.mid_snaps[..] } else { &[][..] })? {
                     if is_tail { captured_tail = true; } else { l.mid_snaps.push(id); }
                 }
             }
@@ -1051,7 +1093,7 @@ fn end(fwd: &mut dyn Forward, pool: Option<&mut PrefixPool>, li: usize, slot: &m
     let Some(l) = slot.as_ref() else { return true };
     if let Some(pool) = pool {
         if l.pos > l.job.prompt.len() && l.pos >= super::prefix::BLOCK && l.prov.is_none() {
-            let _ = take_snapshot(fwd, pool, li, &l.fed, &l.job.image_spans, false, true, 1);
+            let _ = take_snapshot(fwd, pool, li, &l.fed, &l.job.image_spans, false, true, 1, &[]);
         }
     }
     let _ = l.job.tx.send(Out::Done { finish: f, prompt_tokens: l.job.prompt.len(), completion_tokens: l.gen });
@@ -1112,7 +1154,7 @@ fn end_rounds(fwd: &mut dyn Forward, pool: Option<&mut PrefixPool>, li: usize, s
                 if ready {
                     let mut fed = l.job.prompt.clone();
                     fed.extend_from_slice(&l.history[..g - 1]);
-                    let _ = take_snapshot(fwd, pool, li, &fed, &l.job.image_spans, false, true, 1);
+                    let _ = take_snapshot(fwd, pool, li, &fed, &l.job.image_spans, false, true, 1, &[]);
                 }
             }
         }

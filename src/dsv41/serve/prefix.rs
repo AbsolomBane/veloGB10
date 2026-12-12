@@ -116,6 +116,20 @@ pub fn boundary_plan(prompt_len: usize, hit: usize, chunk: usize, tail: usize, c
     out
 }
 
+/// Leg PFX4: the driver pool's segment size (`cuMemAllocAsync` rounds a snapshot request up to it). A free
+/// that does not empty whole segments returns nothing to the box: the 19:16:34 trace's 18 MB mids freed 0.
+pub const LIVE_FREE_SEGMENT: u64 = 32 << 20;
+
+/// Leg PFX4: what `prepare_insert_vl` did with a state.
+pub(crate) enum Prepare {
+    /// The pool made room (and dropped a weaker duplicate, if any).
+    Ready,
+    /// An equal-or-stronger state already covers it: nothing to copy.
+    Duplicate,
+    /// The pool could not make room.
+    Refused,
+}
+
 /// The pool: kept states under a byte budget, two-tier LRU (`tail == false` evicted before `tail == true`).
 pub struct PrefixPool {
     budget: u64,
@@ -209,15 +223,46 @@ impl PrefixPool {
 
     /// Evict one entry: always `snap.tail == false` (LRU among non-tail) first; `snap.tail == true` (LRU among tail)
     /// only when `allow_tail` is true and zero `snap.tail == false` entries remain.
-    fn evict_one(&mut self, allow_tail: bool) -> bool {
-        let victim = if allow_tail {
-            self.entries.iter().enumerate().min_by_key(|(_, e)| (e.snap.tail, e.used)).map(|(i, _)| i)
-        } else {
-            self.entries.iter().enumerate().filter(|(_, e)| !e.snap.tail).min_by_key(|(_, e)| e.used).map(|(i, _)| i)
-        };
+    fn evict_one(&mut self, allow_tail: bool, protect: &[u64]) -> bool {
+        // Leg PFX4: another request's non-tail state first, then this request's own protected mids (a
+        // fallback is worth less than another lane's tail), then a tail (the c8d968c two-tier rule).
+        let mut victim = self.entries.iter().enumerate()
+            .filter(|(_, e)| !e.snap.tail && !protect.contains(&e.id))
+            .min_by_key(|(_, e)| e.used).map(|(i, _)| i);
+        if victim.is_none() {
+            victim = self.entries.iter().enumerate()
+                .filter(|(_, e)| !e.snap.tail)
+                .min_by_key(|(_, e)| e.used).map(|(i, _)| i);
+        }
+        if victim.is_none() && allow_tail {
+            victim = self.entries.iter().enumerate()
+                .filter(|(_, e)| e.snap.tail)
+                .min_by_key(|(_, e)| e.used).map(|(i, _)| i);
+        }
         let Some(i) = victim else { return false };
         self.evict_at(i);
         true
+    }
+
+    /// Leg PFX4: evict one non-tail state that is not `protect`ed, to turn accounting bytes into real free
+    /// memory. Prefer the smallest state that alone covers `deficit` and owns at least one driver pool
+    /// segment (`LIVE_FREE_SEGMENT`): a free inside a shared segment returns nothing. Otherwise take the
+    /// largest. Returns the evicted id; `None` when only tails and protected states remain.
+    pub(crate) fn evict_for_live(&mut self, deficit: u64, protect: &[u64]) -> Option<u64> {
+        let mut covering: Option<(usize, u64)> = None;
+        let mut largest: Option<(usize, u64)> = None;
+        for (i, e) in self.entries.iter().enumerate() {
+            if e.snap.tail || protect.contains(&e.id) { continue; }
+            let b = e.snap.bytes;
+            if largest.map_or(true, |(_, lb)| b > lb) { largest = Some((i, b)); }
+            if b >= deficit.max(LIVE_FREE_SEGMENT) && covering.map_or(true, |(_, cb)| b < cb) {
+                covering = Some((i, b));
+            }
+        }
+        let (i, _) = covering.or(largest)?;
+        let id = self.entries[i].id;
+        self.evict_at(i);
+        Some(id)
     }
 
     fn evict_at(&mut self, i: usize) {
@@ -244,14 +289,14 @@ impl PrefixPool {
     /// Leg PFX2: pre-evict entries before `Forward::snapshot` allocates on the GPU. Returns false when the state
     /// cannot be admitted (over budget, or non-tail would displace a `tail == true` entry).
     pub fn prepare_insert(&mut self, bytes: u64, is_tail: bool) -> bool {
-        self.prepare_insert_within(bytes, is_tail, self.budget)
+        self.prepare_insert_within(bytes, is_tail, self.budget, &[])
     }
 
-    fn prepare_insert_within(&mut self, bytes: u64, is_tail: bool, budget: u64) -> bool {
+    fn prepare_insert_within(&mut self, bytes: u64, is_tail: bool, budget: u64, protect: &[u64]) -> bool {
         let kept_tails = if is_tail { 0 } else { self.tail_bytes };
         if kept_tails.saturating_add(bytes) > budget { return false; }
         while self.bytes.saturating_add(bytes) > budget {
-            if !self.evict_one(is_tail) { return false; }
+            if !self.evict_one(is_tail, protect) { return false; }
         }
         true
     }
@@ -266,16 +311,19 @@ impl PrefixPool {
     /// engine skips copying a duplicate snapshot on the GPU; if a weaker state exists, drops it first so its bytes are
     /// reclaimed before checking room or evicting other entries.
     pub fn prepare_insert_for_vl(&mut self, tokens: &[u32], spans: &[ImageSpanKey], bytes: u64, is_tail: bool, is_full: bool) -> bool {
-        self.prepare_insert_vl(tokens, spans, bytes, is_tail, is_full, false, self.budget)
+        matches!(self.prepare_insert_vl(tokens, spans, bytes, is_tail, is_full, false, self.budget, &[]), Prepare::Ready)
     }
 
+    /// Leg PFX4: `protect` = states this request must keep as its fallback (its own mid-prompt checkpoints):
+    /// they are never evicted to make room for its prompt-end tail.
     pub(crate) fn prepare_insert_vl(&mut self, tokens: &[u32], spans: &[ImageSpanKey], bytes: u64,
-                                    is_tail: bool, is_full: bool, prioritize_tail: bool, budget: u64) -> bool {
+                                    is_tail: bool, is_full: bool, prioritize_tail: bool, budget: u64,
+                                    protect: &[u64]) -> Prepare {
         // A refused upgrade must leave an existing fallback intact.
-        if prioritize_tail && is_tail && bytes > budget { return false; }
+        if prioritize_tail && is_tail && bytes > budget { return Prepare::Refused; }
         let pos = tokens.len();
         let min_pos = if is_tail { TAIL_MIN_POS } else { BLOCK };
-        if pos < min_pos { return false; }
+        if pos < min_pos { return Prepare::Refused; }
         let rule = attn_rule();
         let entry_spans = spans_covering(spans, pos);
         if let Some(i) = self.entries.iter().position(|e| {
@@ -286,7 +334,7 @@ impl PrefixPool {
             if covers {
                 self.clock += 1;
                 self.entries[i].used = self.clock;
-                return false;
+                return Prepare::Duplicate;
             }
             self.remove_at(i);
         }
@@ -303,7 +351,7 @@ impl PrefixPool {
                 self.evict_at(i);
             }
         }
-        self.prepare_insert_within(bytes, is_tail, budget)
+        if self.prepare_insert_within(bytes, is_tail, budget, protect) { Prepare::Ready } else { Prepare::Refused }
     }
 
     /// Keep `snap` (covering `tokens[..snap.pos]`) and return its pool entry id when kept.
@@ -326,7 +374,7 @@ impl PrefixPool {
         }
         if !self.room_for_kind(snap.bytes, snap.tail) { return None; }
         while self.bytes.saturating_add(snap.bytes) > self.budget {
-            if !self.evict_one(snap.tail) { return None; }
+            if !self.evict_one(snap.tail, &[]) { return None; }
         }
         self.clock += 1;
         let id = self.next_id;
@@ -374,7 +422,7 @@ impl PrefixPool {
         self.budget = budget;
         let mut n = 0;
         while self.bytes > self.budget {
-            if !self.evict_one(true) { break; }
+            if !self.evict_one(true, &[]) { break; }
             n += 1;
         }
         n

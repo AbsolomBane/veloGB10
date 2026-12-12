@@ -182,6 +182,11 @@ pub trait Forward {
     fn state_bytes_for(&self, pos: usize, _is_tail: bool) -> Option<u64> { self.state_bytes(pos) }
     /// Leg PFX2: flush any queued device snapshot frees (and trim the device pool when budget is tight) before allocating.
     fn flush_frees(&mut self) -> Result<()> { Ok(()) }
+    /// Leg PFX4: a snapshot the engine did not take. `reason` is one of "min-pos", "live-budget",
+    /// "prepare-insert", "post-eviction" (a refusal) or "duplicate" (a skip: an equal-or-stronger state
+    /// already covers it); `est` the bytes it needed, `budget` the governor's allowance at the decision,
+    /// `live` the real free bytes after evictions.
+    fn snapshot_refused(&mut self, _reason: &'static str, _est: u64, _budget: u64, _live: u64, _is_tail: bool) {}
     /// A forward that failed in a way that leaves it unusable says so: the lane loop stops.
     fn fatal(&self) -> bool { false }
     /// The lane loop is ending.

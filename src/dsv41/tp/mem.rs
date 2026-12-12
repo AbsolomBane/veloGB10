@@ -197,6 +197,19 @@ pub(super) fn trace(model: &TpModel<'_>, event: &str, value: u64) {
         time.as_nanos(), model.rank);
 }
 
+/// Leg PFX4: a snapshot the engine refused, with the numbers. The head runs the admission; the node sees the
+/// same evictions and frees, so this line is the receipt for both ranks.
+pub fn trace_refused(model: &TpModel, reason: &str, est: u64, budget: u64, live: u64, is_tail: bool) {
+    if model.world != 2 || !crate::boot_report::debug() { return; }
+    let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let available = avail().unwrap_or(0);
+    let (reserved, used) = pool_mem(&model.f.g.dev);
+    let (anon, shared) = rss();
+    let graphs = model.graphs.as_ref().map_or(0, |g| g.bytes());
+    crate::reprintln!("[dsv41-mem] time_ns={} rank={} event=snapshot-refused reason={reason} est={est} budget={budget} live={live} tail={} available={available} cuda_reserved={reserved} cuda_used={used} host_anon={anon} host_shared={shared} graphs={graphs}",
+        time.as_nanos(), model.rank, is_tail as u8);
+}
+
 /// One `/proc/meminfo` field in bytes.
 pub fn meminfo(key: &str) -> Option<u64> { crate::uma_mem::meminfo(key) }
 

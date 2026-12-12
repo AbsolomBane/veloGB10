@@ -40,12 +40,13 @@ struct ForwardStub {
     tail_allowance: Option<u64>,
     captured: Vec<usize>,
     memory: Option<TestMemory>,
+    refused: Vec<(&'static str, u64, u64, u64, bool)>,
 }
 
 impl ForwardStub {
     fn new(managed: bool, samples: Vec<Option<u64>>) -> Self {
         Self { managed, samples: samples.into(), restores: Vec::new(), truncates: Vec::new(), flushes: 0,
-               layout: None, tail_allowance: None, captured: Vec::new(), memory: None }
+               layout: None, tail_allowance: None, captured: Vec::new(), memory: None, refused: Vec::new() }
     }
 
     fn long_tp() -> Self {
@@ -129,6 +130,9 @@ impl Forward for ForwardStub {
     fn flush_frees(&mut self) -> anyhow::Result<()> {
         self.flushes += 1;
         Ok(())
+    }
+    fn snapshot_refused(&mut self, reason: &'static str, est: u64, budget: u64, live: u64, is_tail: bool) {
+        self.refused.push((reason, est, budget, live, is_tail));
     }
 }
 
@@ -224,7 +228,7 @@ fn long_repeat_recaptures_a_tail_when_the_measured_allowance_recovers() {
     let mut fwd = ForwardStub::long_tp();
     let mut pool = PrefixPool::new(RECOVERED, MIN_KEEP);
     let prompt = vec![42; LONG];
-    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1).unwrap().is_some());
+    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1, &[]).unwrap().is_some());
     assert_eq!(admit_cached(&mut fwd, &mut pool, prompt.clone()), LONG - 1);
 
     // Pressure was sampled during the hit. It is safe to evict the restored copy from the pool.
@@ -235,11 +239,11 @@ fn long_repeat_recaptures_a_tail_when_the_measured_allowance_recovers() {
     // The last prefill call finished before the normal governor tick. A fresh reading can admit
     // a new prompt-end snapshot. Without the retry, prepare_insert refuses it under the stale cap.
     fwd.tail_allowance = Some(RECOVERED);
-    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1).unwrap().is_some());
+    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1, &[]).unwrap().is_some());
     assert_eq!(admit_cached(&mut fwd, &mut pool, prompt.clone()), LONG - 1);
 
     // The same prompt with its tail still present is a duplicate, even with no room for a second copy.
-    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1).unwrap().is_none());
+    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1, &[]).unwrap().is_none());
     assert_eq!(fwd.captured, [LONG, LONG]);
 }
 
@@ -257,7 +261,7 @@ fn content_only_long_turns_roll_the_tail_between_requests_with_room_for_one() {
             govern_with(&mut fwd, &mut pool, ASKED, || panic!("TP owns its allowance"));
             fwd.tail_allowance = Some(RECOVERED);
         }
-        assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1).unwrap().is_some());
+        assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1, &[]).unwrap().is_some());
         assert_eq!(pool.positions(), [pos]);
         assert_eq!(pool.bytes(), fwd.state_bytes_for(pos, true).unwrap());
         assert!(pool.bytes() <= pool.budget());
@@ -322,11 +326,11 @@ fn rollover_prefers_the_strict_ancestor_to_an_unrelated_tail() {
     let other = vec![73; 300_000];
     let mut prompt = vec![42; LONG];
     for tokens in [&other, &prompt] {
-        assert!(take_snapshot(&mut fwd, &mut pool, 0, tokens, &[], true, true, 1).unwrap().is_some());
+        assert!(take_snapshot(&mut fwd, &mut pool, 0, tokens, &[], true, true, 1, &[]).unwrap().is_some());
     }
     prompt.push(84);
     assert_eq!(admit_cached(&mut fwd, &mut pool, prompt.clone()), LONG);
-    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1).unwrap().is_some());
+    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1, &[]).unwrap().is_some());
     assert_eq!(pool.positions(), [300_000, LONG + 1]);
     assert_eq!(pool.tail_evictions, 1);
     assert_eq!(fwd.flushes, 1, "the old tail must be freed before capture");
@@ -338,13 +342,13 @@ fn tp2_970k_repeated_prompt_keeps_the_tail_after_the_hit() {
     let mut pool = PrefixPool::new(ASKED, MIN_KEEP);
     let prompt = vec![42; LONG];
     govern_with(&mut fwd, &mut pool, ASKED, || panic!("TP owns its allowance"));
-    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1).unwrap().is_some());
+    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1, &[]).unwrap().is_some());
     assert_eq!(admit_cached(&mut fwd, &mut pool, prompt.clone()), LONG - 1);
 
     fwd.memory.as_mut().unwrap().empty_available = EMPTY_AFTER_DRIFT;
     govern_with(&mut fwd, &mut pool, ASKED, || panic!("TP owns its allowance"));
     assert_eq!(admit_cached(&mut fwd, &mut pool, prompt.clone()), LONG - 1);
-    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1).unwrap().is_none());
+    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1, &[]).unwrap().is_none());
     assert_eq!(fwd.captured, [LONG]);
 }
 
@@ -361,7 +365,7 @@ fn tp2_970k_three_turn_chat_every_turn_cached() {
             // TP has not polled again. Its live copy limit still has to recycle the existing tail.
             fwd.memory.as_mut().unwrap().empty_available = EMPTY_AFTER_DRIFT;
         }
-        assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1).unwrap().is_some());
+        assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1, &[]).unwrap().is_some());
         assert_eq!(pool.positions(), [pos]);
         assert!(fwd.memory.as_ref().unwrap().available() >= OPERATOR_FLOOR + mem::RESERVE);
         if turn > 0 {
@@ -378,8 +382,8 @@ fn tp2_live_snapshot_guard_rechecks_after_eviction_and_refuses_missing_samples()
     let mut pool = PrefixPool::new(ASKED, MIN_KEEP);
     let mut prompt = vec![42; LONG];
     fwd.memory.as_mut().unwrap().copy_samples.push_back(None);
-    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1).unwrap().is_none());
-    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1).unwrap().is_some());
+    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1, &[]).unwrap().is_none());
+    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1, &[]).unwrap().is_some());
     prompt.extend([50; 21]);
 
     // The projected budget permits replacement. The physically available bytes after the free and
@@ -387,7 +391,197 @@ fn tp2_live_snapshot_guard_rechecks_after_eviction_and_refuses_missing_samples()
     let m = fwd.memory.as_mut().unwrap();
     m.empty_available = EMPTY_AFTER_DRIFT;
     m.copy_samples.extend([Some(m.available()), Some(5_620_000_000), Some(5_620_000_000)]);
-    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1).unwrap().is_none());
+    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1, &[]).unwrap().is_none());
     assert_eq!(fwd.flushes, 1);
     assert_eq!(fwd.captured, [LONG]);
+}
+
+
+// ---- leg PFX4: the prompt-end tail must survive frees that return nothing -------------------------------
+
+const TRACE_LINE: u64 = 5_110_612_736;
+const TRACE_FLOOR: u64 = 3_500_000_000;
+const TRACE_AVAIL: u64 = 5_465_001_984;          // line + 354,389,248 (19:16:34 trim-after)
+const TRACE_AVAIL_ROOM: u64 = TRACE_LINE + 400_000_000;
+const TRACE_TAIL: u64 = 283_717_376;             // A's prompt-end tail (315,498 tokens)
+const TRACE_A_PROMPT: usize = 315_498;
+
+/// A snapshot whose free is queued: `flush_frees` returns its bytes only when it owns whole 32 MiB pool
+/// segments (the trace: 18 MB mids returned 0, the 273.8 MB end state returned 273.6 MB).
+struct TraceFree { bytes: u64, q: Arc<std::sync::Mutex<Vec<u64>>> }
+impl Drop for TraceFree {
+    fn drop(&mut self) { self.q.lock().unwrap_or_else(|e| e.into_inner()).push(self.bytes); }
+}
+
+struct TraceStub {
+    avail: u64,
+    free_q: Arc<std::sync::Mutex<Vec<u64>>>,
+    governor: mem::Governor,
+    captured: Vec<usize>,
+    flushes: usize,
+    refused: Vec<(&'static str, u64, u64, u64, bool)>,
+}
+
+impl TraceStub {
+    fn new(avail: u64) -> Self {
+        let mut governor = mem::Governor::new(ASKED, 0, false);
+        governor.floor = TRACE_FLOOR;
+        governor.set_kv_pool_guard(true);
+        Self { avail, free_q: Arc::default(), governor, captured: Vec::new(), flushes: 0, refused: Vec::new() }
+    }
+    fn entry(&self, pos: usize, bytes: u64, tail: bool) -> Snapshot {
+        Snapshot { pos, bytes, data: Box::new(TraceFree { bytes, q: Arc::clone(&self.free_q) }), min_suffix: 0, tail }
+    }
+}
+
+impl Forward for TraceStub {
+    fn name(&self) -> &'static str { "cpu-pfx4-trace-stub" }
+    fn vocab(&self) -> usize { 129_280 }
+    fn lanes(&self) -> usize { 4 }
+    fn max_seq_len(&self) -> usize { 1_048_576 }
+    fn rounds(&self) -> bool { true }
+    fn has_tail_snaps(&self) -> bool { true }
+    fn prioritizes_prefix_tail(&self) -> bool { true }
+    fn has_prefix_pool_governor(&self) -> bool { true }
+    fn prefill(&mut self, _: usize, _: usize, _: &[u32]) -> anyhow::Result<RowOut> { unreachable!("admission only") }
+    fn step(&mut self, _: &[StepRow]) -> anyhow::Result<Vec<RowOut>> { unreachable!("admission only") }
+    fn snapshot(&mut self, _: usize, pos: usize) -> anyhow::Result<Snapshot> {
+        let bytes = self.state_bytes_for(pos, true).expect("the trace's prompt-end tail");
+        self.avail -= bytes;
+        self.captured.push(pos);
+        Ok(self.entry(pos, bytes, true))
+    }
+    fn restore(&mut self, _: usize, _: &Snapshot) -> anyhow::Result<()> { Ok(()) }
+    fn truncate(&mut self, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+    fn release(&mut self, _: usize) {}
+    fn state_bytes_for(&self, pos: usize, is_tail: bool) -> Option<u64> {
+        match (pos, is_tail) {
+            (TRACE_A_PROMPT, true) => Some(TRACE_TAIL),
+            (304_362, false) => Some(273_806_080),
+            _ => None,
+        }
+    }
+    fn prefix_snapshot_budget(&mut self, pool_bytes: u64, pos: usize, bytes: u64, lanes: usize) -> Option<u64> {
+        let available = self.avail;
+        self.governor.snapshot_budget(pool_bytes, pos, bytes, lanes, 1000, || Some(available), || {})
+    }
+    fn flush_frees(&mut self) -> anyhow::Result<()> {
+        self.flushes += 1;
+        let freed: Vec<u64> = std::mem::take(&mut *self.free_q.lock().unwrap_or_else(|e| e.into_inner()));
+        for b in freed {
+            if b >= super::super::prefix::LIVE_FREE_SEGMENT { self.avail += b; }
+        }
+        Ok(())
+    }
+    fn snapshot_refused(&mut self, reason: &'static str, est: u64, budget: u64, live: u64, is_tail: bool) {
+        self.refused.push((reason, est, budget, live, is_tail));
+    }
+}
+
+/// The pool at 19:16:34 (lazy4/head.log 1596-1629): ids 86-111, 1,042,989,312 B. `111` is agent A's own
+/// 32K fallback mid (its tokens are A's prompt prefix), `101` agent B's prompt-end tail, `107` B's
+/// non-tail end-of-request state, the rest mid-prompt checkpoints.
+fn trace_pool(fwd: &TraceStub) -> (PrefixPool, u64, u64) {
+    let mut pool = PrefixPool::new(ASKED, MIN_KEEP);
+    let mut tok = 7u32;
+    let mut put = |pool: &mut PrefixPool, pos: usize, bytes: u64, tail: bool| -> Option<u64> {
+        tok += 1;
+        let t = vec![tok; pos];
+        if tail { pool.insert_id(&t, fwd.entry(pos, bytes, true)) }
+        else { assert!(pool.insert(&t, fwd.entry(pos, bytes, false))); None }
+    };
+    // Agent A's own 32K fallback mid (id 111 in the trace). It is inserted FIRST so that an unprotected
+    // admission would evict it before the tail; the fix must keep it.
+    let a_mid = pool.insert_id(&vec![42u32; 32_768], fwd.entry(32_768, 32_086_016, false)).unwrap();
+    for (pos, bytes) in [(20_108, 18_097_152), (20_108, 18_097_152), (20_108, 18_097_152), (20_108, 18_097_152),
+                         (5_272, 4_745_216), (7_297, 6_567_936), (9_322, 8_390_656), (11_348, 10_213_376),
+                         (13_373, 12_036_096), (15_398, 13_858_816), (17_423, 15_681_536), (19_449, 17_504_256),
+                         (35_651, 32_086_016), (68_055, 61_249_536), (132_862, 119_576_576)] {
+        put(&mut pool, pos, bytes, false);
+    }
+    let b_tail = put(&mut pool, 304_356, 273_800_704, true).unwrap();
+    for (pos, bytes) in [(5_272, 4_745_216), (7_297, 6_567_936), (9_322, 8_390_656), (11_348, 10_213_376),
+                         (13_373, 12_036_096), (15_398, 13_858_816), (17_423, 15_681_536), (19_449, 17_504_256)] {
+        put(&mut pool, pos, bytes, false);
+    }
+    let _b_end = put(&mut pool, 304_362, 273_806_080, false);
+    assert_eq!(pool.bytes(), 1_042_989_312, "the trace's pool bytes");
+    (pool, a_mid, b_tail)
+}
+
+#[test]
+fn tp2_prompt_end_tail_survives_frees_that_return_nothing() {
+    let mut fwd = TraceStub::new(TRACE_AVAIL);
+    let (mut pool, a_mid, b_tail) = trace_pool(&fwd);
+    let prompt = vec![42u32; TRACE_A_PROMPT];
+
+    let id = take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1, &[a_mid]).unwrap();
+    assert!(id.is_some(), "A's prompt-end tail must be admitted after evicting a state whose free returns memory");
+    assert!(fwd.refused.is_empty(), "no refusal expected: {:?}", fwd.refused);
+    assert_eq!(fwd.captured, [TRACE_A_PROMPT]);
+    assert!(pool.snapshot(b_tail).is_some(), "B's tail must survive");
+    assert!(pool.snapshot(a_mid).is_some(), "A's own fallback mid must survive");
+    assert!(fwd.flushes >= 2, "the mids' frees and the retry's free are flushed");
+
+    let mut turn2 = prompt.clone();
+    turn2.extend(50..66);
+    assert_eq!(pool.lookup(&turn2).map(|x| x.1), Some(TRACE_A_PROMPT),
+               "A's turn-2 lookup must resume at its prompt end, not the 32K fallback");
+}
+
+#[test]
+fn refused_tail_reports_its_reason_and_numbers() {
+    let mut fwd = TraceStub::new(TRACE_AVAIL);
+    let mut pool = PrefixPool::new(ASKED, MIN_KEEP);
+    let a_mid = pool.insert_id(&vec![42u32; 32_768], fwd.entry(32_768, 32_086_016, false)).unwrap();
+    let b_tail = pool.insert_id(&vec![9u32; 304_356], fwd.entry(304_356, 273_800_704, true)).unwrap();
+    // Two 18.1 MB mids: the accounting pass evicts them (their frees return nothing), the live check
+    // still fails, and no non-tail state is left for the retry.
+    assert!(pool.insert(&vec![7u32; 20_108], fwd.entry(20_108, 18_097_152, false)));
+    assert!(pool.insert(&vec![8u32; 20_108], fwd.entry(20_108, 18_097_152, false)));
+    let prompt = vec![42u32; TRACE_A_PROMPT];
+
+    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1, &[a_mid]).unwrap().is_none());
+    assert_eq!(fwd.refused.len(), 1);
+    let (reason, est, _budget, live, tail) = fwd.refused[0];
+    assert_eq!(reason, "post-eviction", "only tails and the protected mid remain");
+    assert_eq!((est, tail), (TRACE_TAIL, true));
+    assert!(live < est, "the live free bytes are reported: {live} < {est}");
+    assert!(pool.snapshot(b_tail).is_some() && pool.snapshot(a_mid).is_some());
+}
+
+#[test]
+fn duplicate_tail_is_reported_not_captured() {
+    let mut fwd = TraceStub::new(TRACE_AVAIL_ROOM);
+    let mut pool = PrefixPool::new(ASKED, MIN_KEEP);
+    let prompt = vec![42u32; TRACE_A_PROMPT];
+    assert!(pool.insert(&vec![9u32; 304_356], fwd.entry(304_356, 273_800_704, true)));
+    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1, &[]).unwrap().is_some());
+    assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1, &[]).unwrap().is_none());
+    assert_eq!(fwd.captured, [TRACE_A_PROMPT]);
+    assert_eq!(fwd.refused.last().map(|r| r.0), Some("duplicate"));
+}
+
+#[test]
+fn short_prompt_reports_min_pos() {
+    let mut fwd = TraceStub::new(TRACE_AVAIL);
+    let mut pool = PrefixPool::new(ASKED, MIN_KEEP);
+    assert!(take_snapshot(&mut fwd, &mut pool, 0, &vec![42u32; 100], &[], false, true, 1, &[]).unwrap().is_none());
+    assert_eq!(fwd.refused.last().map(|r| r.0), Some("min-pos"));
+}
+
+
+#[test]
+fn non_tail_snapshot_failing_the_live_check_is_refused_without_the_retry() {
+    let mut fwd = TraceStub::new(TRACE_AVAIL);
+    let (mut pool, _a_mid, b_tail) = trace_pool(&fwd);
+    // A non-tail state at B's end position: the accounting pass makes room, the live check fails, and
+    // fix4 must keep the c8d968c single check -- no further eviction, no snapshot.
+    let tokens = vec![9u32; 304_362];
+    let id = take_snapshot(&mut fwd, &mut pool, 0, &tokens, &[], false, true, 1, &[]).unwrap();
+    assert!(id.is_none(), "a non-tail state keeps the c8d968c single live check");
+    assert_eq!(fwd.refused.last().map(|r| r.0), Some("post-eviction"));
+    assert_eq!(pool.evictions, 1, "only the accounting pass evicted; the live retry must not run");
+    assert!(fwd.captured.is_empty());
+    assert!(pool.snapshot(b_tail).is_some(), "B's tail must survive");
 }

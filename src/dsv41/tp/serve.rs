@@ -1701,6 +1701,11 @@ impl Forward for TpForward<'_, '_> {
     }
     fn flush_frees(&mut self) -> Result<()> { self.flush_frees_inner(true).map(|_| ()) }
 
+    fn snapshot_refused(&mut self, reason: &'static str, est: u64, budget: u64, live: u64, is_tail: bool) {
+        m::snapshot_refused(reason);
+        super::mem::trace_refused(&self.s.m, reason, est, budget, live, is_tail);
+    }
+
     fn prefill(&mut self, lane: usize, from: usize, tokens: &[u32]) -> Result<RowOut> {
         self.flush_frees()?;
         ensure!(self.s.m.lanes[lane].pos == from, "lane {lane} holds {} positions, asked to resume at {from}", self.s.m.lanes[lane].pos);
