@@ -583,7 +583,7 @@ fn spill_drained(fwd: &mut dyn Forward, pool: &mut PrefixPool) {
                 });
                 for k in victims { if let Err(e) = fwd.spill_delete(k) { crate::reprintln!("dsv41: spill delete {k:016x} failed: {e:#}"); } }
             }
-            Ok(false) => {}
+            Ok(false) => { pool.spill_remove(key); }
             Err(e) => crate::reprintln!("dsv41: spill {key:016x} failed: {e:#}"),
         }
     }
@@ -592,7 +592,7 @@ fn spill_drained(fwd: &mut dyn Forward, pool: &mut PrefixPool) {
 /// Leg SPILL1: a full state the pool refused goes straight from the lane's pages to NVMe (spill on refusal).
 /// Returns true when every rank accepted the write.
 fn spill_refused(fwd: &mut dyn Forward, pool: &mut PrefixPool, li: usize, tokens: &[u32],
-                 spans: &[crate::dsv41::vision::preproc::ImageSpanKey], is_tail: bool, is_full: bool, est: u64) -> bool {
+                 spans: &[crate::dsv41::vision::preproc::ImageSpanKey], is_tail: bool, is_full: bool, est: u64, reason: &str) -> bool {
     if !fwd.spill_enabled() || !is_full { return false; }
     let spans_k: Vec<crate::dsv41::tp::spill_io::SpanKey> = spans.iter()
         .map(|x| crate::dsv41::tp::spill_io::SpanKey { start: x.start as u64, end: x.end as u64, digest: x.digest }).collect();
@@ -605,9 +605,14 @@ fn spill_refused(fwd: &mut dyn Forward, pool: &mut PrefixPool, li: usize, tokens
                 min_suffix: 0, tail: is_tail, bytes: est, created: 0, used: 0,
             });
             for k in victims { if let Err(e) = fwd.spill_delete(k) { crate::reprintln!("dsv41: spill delete {k:016x} failed: {e:#}"); } }
-            true
+            let kept = pool.spill().is_some_and(|tier| tier.get(key).is_some());
+            if kept {
+                crate::reprintln!("dsv41 kv spill: refused capture reason={reason} lane={li} pos={} tail={} est={est} spilled to {key:016x} on every rank",
+                                  tokens.len(), u8::from(is_tail));
+            }
+            kept
         }
-        Ok(false) => false,
+        Ok(false) => { pool.spill_remove(key); false }
         Err(e) => { crate::reprintln!("dsv41: spill on refusal at {} failed: {e:#}", tokens.len()); false }
     }
 }
@@ -647,7 +652,7 @@ fn take_snapshot(
     if live_budget.is_some_and(|budget| est == 0 || est > budget) {
         let live = live_budget.unwrap_or(0);
         fwd.snapshot_refused("live-budget", est, live, live, is_tail);
-        spill_refused(fwd, pool, li, tokens, spans, is_tail, is_full, est);
+        spill_refused(fwd, pool, li, tokens, spans, is_tail, is_full, est, "live-budget");
         return Ok(None);
     }
     let budget = live_budget.map_or(pool.budget(), |live| live.min(pool.budget()));
@@ -662,7 +667,7 @@ fn take_snapshot(
             spill_drained(fwd, pool);
             if pool.evictions > ev0 || pool.len() < len0 { fwd.flush_frees()?; }
             fwd.snapshot_refused("prepare-insert", est, budget, budget, is_tail);
-            spill_refused(fwd, pool, li, tokens, spans, is_tail, is_full, est);
+            spill_refused(fwd, pool, li, tokens, spans, is_tail, is_full, est, "prepare-insert");
             return Ok(None);
         }
     }
@@ -681,7 +686,7 @@ fn take_snapshot(
         // end-of-request states keep the c8d968c single check (their evictions are accounting-only).
         if live < est && !is_tail {
             fwd.snapshot_refused("post-eviction", est, budget, live, is_tail);
-            spill_refused(fwd, pool, li, tokens, spans, is_tail, is_full, est);
+            spill_refused(fwd, pool, li, tokens, spans, is_tail, is_full, est, "post-eviction");
             return Ok(None);
         }
         let mut rounds = 0usize;
@@ -691,7 +696,7 @@ fn take_snapshot(
             if fwd.fatal() || !fwd.live_reading_known() || rounds >= LIVE_EVICT_ROUNDS
                 || pool.evict_for_live(est - live, protect).is_none() {
                 fwd.snapshot_refused("post-eviction", est, budget, live, is_tail);
-                spill_refused(fwd, pool, li, tokens, spans, is_tail, is_full, est);
+                spill_refused(fwd, pool, li, tokens, spans, is_tail, is_full, est, "post-eviction");
                 return Ok(None);
             }
             spill_drained(fwd, pool);
@@ -820,10 +825,11 @@ fn admit(fwd: &mut dyn Forward, pool: Option<&mut PrefixPool>, cfg: &EngineCfg, 
                         crate::reprintln!("dsv41: spilled state at {sp} cannot resume this {}-token prompt ({e:#}); trying the next kept state or a cold prefill", job.prompt.len());
                         continue;
                     }
-                    match fwd.restore_spilled(li, key) {
+                    match fwd.restore_spilled(li, key, sp) {
                         Ok(Some(p)) => (p, tl),
                         Ok(None) => {
                             pool.refuse_key(key, pos);
+                            pool.spill_remove(key);
                             refused_keys.push(key);
                             crate::reprintln!("dsv41: spilled state {key:016x} could not be restored on every rank; cold prefill");
                             continue;

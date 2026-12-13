@@ -306,6 +306,14 @@
     /// (`help_text`); the hand-written part is `print_help` in src/main.rs (a binary: its text is
     /// read from the source here, as the env-read test above reads the tree).
     #[test]
+    fn dsv41_spill_directory_is_rank_local_but_quota_and_bounce_are_spmd() {
+        let scope = |flag| lookup(flag).unwrap().def().scope;
+        assert_eq!(scope("dsv41-kv-spill-dir"), Scope::Local);
+        assert_eq!(scope("dsv41-kv-spill-gb"), Scope::Spmd);
+        assert_eq!(scope("dsv41-kv-spill-bounce-mb"), Scope::Spmd);
+    }
+
+    #[test]
 
     /// CLIPRUNE1: `--help` is the day-to-day launch set ONLY; `--help-advanced` is everything.
     /// Drift in either fails against the committed snapshot fixtures; refresh (after a DELIBERATE

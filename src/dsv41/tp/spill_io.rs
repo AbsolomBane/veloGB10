@@ -18,16 +18,10 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-
-use crate::dsv41::fwd::dev::Buf;
-
 pub const MAGIC: &[u8; 8] = b"GB10KVS1";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const BLOCK: usize = 4096;
 pub const MAX_BOUNCE: usize = 64 << 20;
-pub const DEFAULT_BOUNCE: usize = 32 << 20;
 pub const MAX_QUOTA_GB: u64 = 10;
 
 /// FNV-1a, 64-bit (the repo's checksum for spilled payloads: `src/kv_spill.rs:140`).
@@ -59,7 +53,7 @@ pub struct Header {
     /// the attention split rule the state was made under (`prefix::attn_rule`)
     pub rule: u8,
     pub min_suffix: u64,
-    /// bytes of the region area (padding included) and of the tail area (padding included)
+    /// Padded region bytes and the exact number of tail bytes.
     pub payload_bytes: u64,
     pub tail_bytes: u64,
     pub hist_len: u64,
@@ -331,7 +325,7 @@ pub fn seal_header(h: &mut Header, m: &Meta, tail_len: usize) {
     h.rings_len = m.rings.len() as u32;
     h.srcs_len = m.srcs.len() as u32;
     h.spans_len = m.spans.len() as u32;
-    h.tail_bytes = align(tail_len) as u64;
+    h.tail_bytes = tail_len as u64;
     let lens = region_lens(m);
     h.geometry_digest = geometry_digest(&lens);
     h.payload_bytes = lens.iter().map(|&l| align(l) as u64).sum();
@@ -350,17 +344,20 @@ fn get_block(f: &File, path: &Path, buf: &mut Bounce, at: u64, n: usize, crc: &m
 
 /// Write one state. `addrs[i]` is the source of region `i` (see `region_lens`), `tail` the source of the
 /// tail area (None = no tail). Returns the payload checksum.
-pub fn write_state(path: &Path, h: &Header, m: &Meta, addrs: &[u64], tail: Option<u64>, bounce: usize,
+pub fn write_state(path: &Path, h: &Header, m: &Meta, addrs: &[u64], tail: Option<u64>, buf: &mut Bounce,
                    src: &mut dyn ChunkSrc) -> Result<u64> {
     let lens = region_lens(m);
     ensure!(addrs.len() == lens.len(), "write_state: {} addresses for {} regions", addrs.len(), lens.len());
     let lay = layout(h, m);
     let f = open_direct(path, true)?;
-    let mut buf = Bounce::aligned(bounce);
     let chunk = buf.len();
     let mut crc: u64 = 0xcbf2_9ce4_8422_2325;
-    put_block(&f, path, 0, &h.encode(), &mut crc)?;
-    put_block(&f, path, lay.meta_at, &m.encode(), &mut crc)?;
+    buf.as_mut_slice()[..BLOCK].copy_from_slice(&h.encode());
+    put_block(&f, path, 0, &buf.as_slice()[..BLOCK], &mut crc)?;
+    for (i, block) in m.encode().chunks(chunk).enumerate() {
+        buf.as_mut_slice()[..block.len()].copy_from_slice(block);
+        put_block(&f, path, lay.meta_at + (i * chunk) as u64, &buf.as_slice()[..block.len()], &mut crc)?;
+    }
     for (i, &(at, len)) in lay.regions.iter().enumerate() {
         let padded = align(len);
         let mut off = 0usize;
@@ -393,45 +390,52 @@ pub fn write_state(path: &Path, h: &Header, m: &Meta, addrs: &[u64], tail: Optio
     tr[8..16].copy_from_slice(&crc.to_le_bytes());
     tr[16..24].copy_from_slice(&h.payload_bytes.to_le_bytes());
     tr[24..32].copy_from_slice(&lay.file_len.to_le_bytes());
-    f.write_all_at(&tr, lay.trailer_at).with_context(|| format!("KV spill: write trailer {}", path.display()))?;
+    buf.as_mut_slice()[..BLOCK].copy_from_slice(&tr);
+    f.write_all_at(&buf.as_slice()[..BLOCK], lay.trailer_at).with_context(|| format!("KV spill: write trailer {}", path.display()))?;
     Ok(crc)
 }
 
 /// Read the header and the metadata only (validation before any payload is moved).
-pub fn read_header(path: &Path) -> Result<(Header, Meta)> {
+fn open_state(path: &Path) -> Result<(File, Header, Meta)> {
     let f = open_direct(path, false)?;
     let mut hb = Bounce::aligned(BLOCK);
     f.read_exact_at(hb.as_mut_slice(), 0).with_context(|| format!("KV spill: read header {}", path.display()))?;
     let h = Header::decode(hb.as_slice())?;
-    let mlen = align(4 * h.hist_len as usize + h.vl_len as usize + 16 * h.rings_len as usize
-                     + 64 * h.srcs_len as usize + 48 * h.spans_len as usize);
+    let mlen = h.hist_len.checked_mul(4).and_then(|n| n.checked_add(h.vl_len))
+        .and_then(|n| n.checked_add(16 * u64::from(h.rings_len) + 64 * u64::from(h.srcs_len)
+                                  + 48 * u64::from(h.spans_len)))
+        .context("KV spill: metadata length overflow")?;
+    ensure!(mlen <= MAX_BOUNCE as u64, "KV spill: invalid metadata length {mlen}");
+    let mlen = align(mlen as usize);
     let mut mb = Bounce::aligned(mlen.max(BLOCK));
     f.read_exact_at(&mut mb.as_mut_slice()[..mlen], BLOCK as u64).with_context(|| format!("KV spill: read metadata {}", path.display()))?;
     let m = Meta::decode(&mb.as_slice()[..mlen], &h)?;
-    Ok((h, m))
+    Ok((f, h, m))
 }
 
 /// Stream a state into `dsts` (one destination address per region, in `region_lens` order) and verify the
-/// trailer checksum. A short file, a bad checksum or a bad trailer is an error, never a partial restore.
-pub fn read_state(path: &Path, bounce: usize, dsts: &[u64], tail_dst: Option<u64>, dst: &mut dyn ChunkDst) -> Result<(Header, Meta)> {
-    let (h, m) = read_header(path)?;
-    let lens = region_lens(&m);
+/// trailer checksum. On error the caller must discard the lane, which may have been partially overwritten.
+fn read_payload(path: &Path, f: &File, h: &Header, m: &Meta, buf: &mut Bounce,
+                dsts: &[u64], tail_dst: Option<u64>, dst: &mut dyn ChunkDst) -> Result<()> {
+    let lens = region_lens(m);
     ensure!(dsts.len() == lens.len(), "read_state: {} destinations for {} regions", dsts.len(), lens.len());
-    let lay = layout(&h, &m);
-    let f = open_direct(path, false)?;
-    let mut buf = Bounce::aligned(bounce);
+    let lay = layout(h, m);
     let chunk = buf.len();
     let mut crc: u64 = 0xcbf2_9ce4_8422_2325;
-    get_block(&f, path, &mut buf, 0, BLOCK, &mut crc)?;
-    let mlen = align(m.len());
-    get_block(&f, path, &mut buf, BLOCK as u64, mlen, &mut crc)?;
+    get_block(f, path, buf, 0, BLOCK, &mut crc)?;
+    ensure!(buf.as_slice()[..BLOCK] == h.encode(), "KV spill: header changed during restore");
+    let metadata = m.encode();
+    for (i, block) in metadata.chunks(chunk).enumerate() {
+        get_block(f, path, buf, BLOCK as u64 + (i * chunk) as u64, block.len(), &mut crc)?;
+        ensure!(&buf.as_slice()[..block.len()] == block, "KV spill: metadata changed during restore");
+    }
     for (i, &(at, len)) in lay.regions.iter().enumerate() {
         let padded = align(len);
         let mut off = 0usize;
         while off < padded {
             let n = (padded - off).min(chunk);
             let real = len.saturating_sub(off).min(n);
-            get_block(&f, path, &mut buf, at + off as u64, n, &mut crc)?;
+            get_block(f, path, buf, at + off as u64, n, &mut crc)?;
             if real > 0 { dst.write_from(dsts[i], off, &buf.as_slice()[..real])?; }
             off += n;
         }
@@ -443,18 +447,26 @@ pub fn read_state(path: &Path, bounce: usize, dsts: &[u64], tail_dst: Option<u64
         while off < padded {
             let n = (padded - off).min(chunk);
             let real = (h.tail_bytes as usize).saturating_sub(off).min(n);
-            get_block(&f, path, &mut buf, lay.tail_at + off as u64, n, &mut crc)?;
+            get_block(f, path, buf, lay.tail_at + off as u64, n, &mut crc)?;
             if real > 0 { dst.write_from(addr, off, &buf.as_slice()[..real])?; }
             off += n;
         }
     }
-    let mut tr = Bounce::aligned(BLOCK);
-    f.read_exact_at(tr.as_mut_slice(), lay.trailer_at).with_context(|| format!("KV spill: read trailer {}", path.display()))?;
-    ensure!(&tr.as_slice()[0..8] == MAGIC, "KV spill trailer magic mismatch in {}", path.display());
-    let want = u64::from_le_bytes(tr.as_slice()[8..16].try_into().unwrap());
+    f.read_exact_at(&mut buf.as_mut_slice()[..BLOCK], lay.trailer_at)
+        .with_context(|| format!("KV spill: read trailer {}", path.display()))?;
+    let tr = &buf.as_slice()[..BLOCK];
+    ensure!(&tr[0..8] == MAGIC, "KV spill trailer magic mismatch in {}", path.display());
+    let want = u64::from_le_bytes(tr[8..16].try_into().unwrap());
     ensure!(want == crc, "KV spill payload checksum mismatch in {} ({want:#x} != {crc:#x})", path.display());
-    let file_len = u64::from_le_bytes(tr.as_slice()[24..32].try_into().unwrap());
+    let file_len = u64::from_le_bytes(tr[24..32].try_into().unwrap());
     ensure!(file_len == lay.file_len, "KV spill file length {} != the layout's {}", file_len, lay.file_len);
+    Ok(())
+}
+
+#[cfg(test)]
+fn read_state(path: &Path, bounce: usize, dsts: &[u64], tail_dst: Option<u64>, dst: &mut dyn ChunkDst) -> Result<(Header, Meta)> {
+    let (f, h, m) = open_state(path)?;
+    read_payload(path, &f, &h, &m, &mut Bounce::aligned(bounce), dsts, tail_dst, dst)?;
     Ok((h, m))
 }
 
@@ -486,160 +498,73 @@ pub fn model_key(cfg: &crate::dsv41::config::Dsv41Config, world: usize, lanes: u
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// The IO thread
-// ---------------------------------------------------------------------------------------------------------------------
-
-/// Counters of the tier (published as `velogb10_dsv41_kv_spill_*`).
-#[derive(Debug, Default)]
-pub struct Stats {
-    pub writes: AtomicU64,
-    pub write_bytes: AtomicU64,
-    pub reads: AtomicU64,
-    pub read_bytes: AtomicU64,
-    pub deletes: AtomicU64,
-    pub errors: AtomicU64,
-    pub rejected: AtomicU64,
-}
-
-pub enum Job {
-    /// Write the state named by `key` from `addrs` (device addresses, `region_lens` order) and `tail`.
-    /// `keep` holds the snapshot's device buffers alive until the write completes.
-    Write { key: u64, header: Header, meta: Meta, addrs: Vec<u64>, tail: Option<u64>, lane: Option<usize>, keep: Vec<Buf> },
-    /// Read the state named by `key` into `dsts`; `ok` is set to false on any failure.
-    Read { key: u64, header: Header, meta: Meta, dsts: Vec<u64>, tail_dst: Option<u64>, lane: Option<usize>, ok: Arc<AtomicBool> },
-    Delete { key: u64 },
-}
-
-/// One rank's spill IO: a thread with its own CUDA stream and ONE pinned bounce buffer.
-pub struct SpillIo {
-    tx: std::sync::mpsc::Sender<Job>,
+// Rank-local IO. Use the model stream so queued GPU writes finish before any D2H copy and the
+// rank cannot mutate or recycle lane buffers until the transfer has completed.
+pub(super) struct SpillIo {
     dir: PathBuf,
-    bounce: usize,
-    /// per lane: jobs in flight (a lane's spill must finish before the lane is reused)
-    pending: Vec<Arc<AtomicU64>>,
-    pub stats: Arc<Stats>,
-    _join: std::thread::JoinHandle<()>,
+    bounce: Bounce,
 }
 
 impl SpillIo {
-    pub fn new(dev: Arc<cudarc::driver::CudaDevice>, dir: PathBuf, bounce: usize, lanes: usize) -> Result<SpillIo> {
+    pub fn new(dir: PathBuf, bounce: usize) -> Result<Self> {
         std::fs::create_dir_all(&dir).with_context(|| format!("KV spill: create {}", dir.display()))?;
-        // Leg SPILL1: a restart starts from an EMPTY tier. The head's index lives in RAM, so files from a previous
-        // boot would be unaccounted and could push the disk past the quota; every rank sweeps its own directory.
-        // (A boot scan that rebuilds the index from the self-describing headers is a phase-2 option.)
-        let mut swept = 0usize;
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.extension().and_then(|x| x.to_str()) == Some("kv") && std::fs::remove_file(&p).is_ok() { swept += 1; }
+        // The index starts empty. Remove the files that would otherwise escape its quota.
+        for entry in std::fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.extension().and_then(|x| x.to_str()) == Some("kv") {
+                std::fs::remove_file(&path).with_context(|| format!("KV spill: sweep {}", path.display()))?;
             }
         }
-        if swept > 0 { crate::reprintln!("dsv41 kv spill: swept {swept} file(s) from {} (the tier starts empty)", dir.display()); }
-        let bounce = bounce.clamp(BLOCK, MAX_BOUNCE);
-        let (tx, rx) = std::sync::mpsc::channel::<Job>();
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
-        let pending: Vec<Arc<AtomicU64>> = (0..lanes).map(|_| Arc::new(AtomicU64::new(0))).collect();
-        let stats = Arc::new(Stats::default());
-        let (st, pd, d) = (Arc::clone(&stats), pending.clone(), dir.clone());
-        let join = std::thread::Builder::new().name("dsv41-kv-spill-io".into()).spawn(move || {
-            let r = (|| -> Result<()> {
-                dev.bind_to_thread().context("KV spill IO: bind the CUDA context")?;
-                let mut stream: cudarc::driver::sys::CUstream = std::ptr::null_mut();
-                let rc = unsafe { cudarc::driver::sys::cuStreamCreate(&mut stream, 0) };
-                ensure!(rc == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "KV spill IO: cuStreamCreate: {rc:?}");
-                let mut bounce = Bounce::pinned(bounce)?;
-                ready_tx.send(Ok(())).ok();
-                while let Ok(job) = rx.recv() {
-                    match job {
-                        Job::Write { key, header, meta, addrs, tail, lane, keep } => {
-                            let path = d.join(file_name(key));
-                            let blen = bounce.len();
-                            let mut src = DevSrc { stream, bounce: &mut bounce };
-                            let r = write_state(&path, &header, &meta, &addrs, tail, blen, &mut src);
-                            match r {
-                                Ok(_) => { st.writes.fetch_add(1, Ordering::Relaxed); st.write_bytes.fetch_add(header.payload_bytes + header.tail_bytes, Ordering::Relaxed); }
-                                Err(e) => { st.errors.fetch_add(1, Ordering::Relaxed); let _ = std::fs::remove_file(&path); eprintln!("dsv41 kv spill: write {key:016x} failed: {e:#}"); }
-                            }
-                            drop(keep);
-                            if let Some(l) = lane { pd[l].fetch_sub(1, Ordering::AcqRel); }
-                        }
-                        Job::Read { key, header, meta: _meta, dsts, tail_dst, lane, ok } => {
-                            let path = d.join(file_name(key));
-                            let blen = bounce.len();
-                            let mut dst = DevDst { stream, bounce: &mut bounce };
-                            let r = read_state(&path, blen, &dsts, tail_dst, &mut dst);
-                            match r {
-                                Ok(_) => { st.reads.fetch_add(1, Ordering::Relaxed); st.read_bytes.fetch_add(header.payload_bytes + header.tail_bytes, Ordering::Relaxed); }
-                                Err(e) => { st.errors.fetch_add(1, Ordering::Relaxed); ok.store(false, Ordering::Release); eprintln!("dsv41 kv spill: read {key:016x} failed: {e:#}"); }
-                            }
-                            if let Some(l) = lane { pd[l].fetch_sub(1, Ordering::AcqRel); }
-                        }
-                        Job::Delete { key } => {
-                            let path = d.join(file_name(key));
-                            match std::fs::remove_file(&path) {
-                                Ok(()) => { st.deletes.fetch_add(1, Ordering::Relaxed); }
-                                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                                Err(e) => { st.errors.fetch_add(1, Ordering::Relaxed); eprintln!("dsv41 kv spill: delete {} failed: {e}", path.display()); }
-                            }
-                        }
-                    }
-                }
-                unsafe { cudarc::driver::sys::cuStreamDestroy_v2(stream); }
-                Ok(())
-            })();
-            if let Err(e) = r { ready_tx.send(Err(e)).ok(); }
-        }).context("KV spill IO: spawn")?;
-        ready_rx.recv().context("KV spill IO: the thread died before it was ready")??;
-        Ok(SpillIo { tx, dir, bounce, pending, stats, _join: join })
+        Ok(Self { dir, bounce: Bounce::pinned(bounce.clamp(BLOCK, MAX_BOUNCE))? })
     }
 
-    pub fn dir(&self) -> &Path { &self.dir }
-    pub fn bounce(&self) -> usize { self.bounce }
-    pub fn path(&self, key: u64) -> PathBuf { self.dir.join(file_name(key)) }
+    fn path(&self, key: u64) -> PathBuf { self.dir.join(file_name(key)) }
 
-    pub fn submit(&self, job: Job) -> Result<()> {
-        if let Job::Write { lane: Some(l), .. } | Job::Read { lane: Some(l), .. } = &job {
-            self.pending[*l].fetch_add(1, Ordering::AcqRel);
+    pub fn open(&self, key: u64) -> Result<(File, Header, Meta)> {
+        open_state(&self.path(key))
+    }
+
+    pub fn write(&mut self, stream: u64, key: u64, h: &Header, m: &Meta, addrs: &[u64], tail: Option<u64>) -> Result<()> {
+        write_state(&self.path(key), h, m, addrs, tail, &mut self.bounce,
+                    &mut DevSrc(stream as cudarc::driver::sys::CUstream))?;
+        Ok(())
+    }
+
+    pub fn read(&mut self, stream: u64, key: u64, file: &File, h: &Header, m: &Meta,
+                dsts: &[u64], tail: Option<u64>) -> Result<()> {
+        read_payload(&self.path(key), file, h, m, &mut self.bounce, dsts, tail,
+                     &mut DevDst(stream as cudarc::driver::sys::CUstream))
+    }
+
+    pub fn delete(&self, key: u64) {
+        let path = self.path(key);
+        if let Err(e) = std::fs::remove_file(&path) {
+            if e.kind() != io::ErrorKind::NotFound {
+                crate::reprintln!("dsv41 kv spill: delete {} failed: {e}", path.display());
+            }
         }
-        self.tx.send(job).map_err(|_| anyhow::anyhow!("KV spill IO: the thread is gone"))
     }
-
-    /// Wait for every job this lane has in flight (a spill must finish before the lane's pages are reused).
-    pub fn wait_lane(&self, lane: usize) {
-        let p = &self.pending[lane];
-        while p.load(Ordering::Acquire) > 0 { std::thread::yield_now(); }
-    }
-
-    pub fn pending_lane(&self, lane: usize) -> u64 { self.pending[lane].load(Ordering::Acquire) }
 }
 
-/// Device -> pinned host, on the IO thread's own stream.
-struct DevSrc<'a> {
-    stream: cudarc::driver::sys::CUstream,
-    bounce: &'a mut Bounce,
-}
+struct DevSrc(cudarc::driver::sys::CUstream);
 
-impl ChunkSrc for DevSrc<'_> {
+impl ChunkSrc for DevSrc {
     fn read_into(&mut self, addr: u64, off: usize, dst: &mut [u8]) -> Result<()> {
-        let r = unsafe { cudarc::driver::sys::cuMemcpyDtoHAsync_v2(dst.as_mut_ptr() as *mut std::ffi::c_void, addr + off as u64, dst.len(), self.stream) };
+        let r = unsafe { cudarc::driver::sys::cuMemcpyDtoHAsync_v2(dst.as_mut_ptr() as *mut std::ffi::c_void, addr + off as u64, dst.len(), self.0) };
         ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "KV spill: dtoh: {r:?}");
-        let rc = unsafe { cudarc::driver::sys::cuStreamSynchronize(self.stream) };
+        let rc = unsafe { cudarc::driver::sys::cuStreamSynchronize(self.0) };
         ensure!(rc == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "KV spill: stream sync: {rc:?}");
         Ok(())
     }
 }
 
-/// Pinned host -> device, on the IO thread's own stream.
-struct DevDst<'a> {
-    stream: cudarc::driver::sys::CUstream,
-    bounce: &'a mut Bounce,
-}
+struct DevDst(cudarc::driver::sys::CUstream);
 
-impl ChunkDst for DevDst<'_> {
+impl ChunkDst for DevDst {
     fn write_from(&mut self, addr: u64, off: usize, src: &[u8]) -> Result<()> {
-        let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(addr + off as u64, src.as_ptr() as *const std::ffi::c_void, src.len(), self.stream) };
+        let r = unsafe { cudarc::driver::sys::cuMemcpyHtoDAsync_v2(addr + off as u64, src.as_ptr() as *const std::ffi::c_void, src.len(), self.0) };
         ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "KV spill: htod: {r:?}");
-        let rc = unsafe { cudarc::driver::sys::cuStreamSynchronize(self.stream) };
+        let rc = unsafe { cudarc::driver::sys::cuStreamSynchronize(self.0) };
         ensure!(rc == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "KV spill: stream sync: {rc:?}");
         Ok(())
     }
@@ -735,9 +660,9 @@ mod tests {
         for &l in &lens { addrs.push(at as u64); at += align(l); }
         let tail_addr = at as u64;
         let mut src = MemSrc { bytes: bytes.clone() };
-        write_state(&p, &h, &m, &addrs, Some(tail_addr), 4096, &mut src).unwrap();
+        write_state(&p, &h, &m, &addrs, Some(tail_addr), &mut Bounce::aligned(BLOCK), &mut src).unwrap();
         // read back into a zeroed vector at the same offsets
-        let mut out = MemDst { bytes: vec![0u8; payload + align(tail_len)] };
+        let mut out = MemDst { bytes: vec![0u8; payload + tail_len] };
         let (h2, m2) = read_state(&p, 4096, &addrs, Some(tail_addr), &mut out).unwrap();
         assert_eq!(h2, h);
         assert_eq!(m2, m);
@@ -757,7 +682,7 @@ mod tests {
         let mut at = 0usize;
         for &l in &lens { addrs.push(at as u64); at += align(l); }
         let mut src = MemSrc { bytes };
-        write_state(&p, &h, &m, &addrs, Some(at as u64), 4096, &mut src).unwrap();
+        write_state(&p, &h, &m, &addrs, Some(at as u64), &mut Bounce::aligned(BLOCK), &mut src).unwrap();
         // flip one byte inside the first region
         let lay = layout(&h, &m);
         let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&p).unwrap();
@@ -779,7 +704,7 @@ mod tests {
         let mut at = 0usize;
         for &l in &lens { addrs.push(at as u64); at += align(l); }
         let mut src = MemSrc { bytes };
-        write_state(&p, &h, &m, &addrs, Some(at as u64), 4096, &mut src).unwrap();
+        write_state(&p, &h, &m, &addrs, Some(at as u64), &mut Bounce::aligned(BLOCK), &mut src).unwrap();
         let len = std::fs::metadata(&p).unwrap().len();
         let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
         f.set_len(len - 4096).unwrap(); // drop the trailer

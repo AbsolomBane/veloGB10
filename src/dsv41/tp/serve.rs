@@ -86,9 +86,7 @@ pub enum Op {
     /// leg SPILL1: write `lane`'s live state at `pos` straight to NVMe (a state the pool refused)
     SpillLane { lane: usize, key: u64, pos: u32, tail: bool },
     /// leg SPILL1: stream `dir/<key>.kv` into `lane`'s own buffers
-    RestoreSpill { lane: usize, key: u64 },
-    /// leg SPILL1: wait for `lane`'s pending spill/restore (before the lane's pages are reused)
-    SpillJoin { lane: usize },
+    RestoreSpill { lane: usize, key: u64, pos: u32 },
     /// leg SPILL1: unlink `dir/<key>.kv`
     SpillDel { key: u64 },
 }
@@ -177,11 +175,11 @@ impl Op {
                 let p = halves(pos);
                 (22.0, vec![lane as f32, k0[0], k0[1], k1[0], k1[1], p[0], p[1], tail as u8 as f32])
             }
-            Op::RestoreSpill { lane, key } => {
+            Op::RestoreSpill { lane, key, pos } => {
                 let (k0, k1) = (halves((key & 0xFFFF_FFFF) as u32), halves((key >> 32) as u32));
-                (23.0, vec![lane as f32, k0[0], k0[1], k1[0], k1[1]])
+                let p = halves(pos);
+                (23.0, vec![lane as f32, k0[0], k0[1], k1[0], k1[1], p[0], p[1]])
             }
-            Op::SpillJoin { lane } => (24.0, vec![lane as f32]),
             Op::SpillDel { key } => {
                 let (k0, k1) = (halves((key & 0xFFFF_FFFF) as u32), halves((key >> 32) as u32));
                 (25.0, vec![k0[0], k0[1], k1[0], k1[1]])
@@ -227,8 +225,8 @@ impl Op {
             21 => Op::Spill { id: join(h[1], h[2]), key: (join(h[3], h[4]) as u64) | ((join(h[5], h[6]) as u64) << 32) },
             22 => Op::SpillLane { lane: u(1), key: (join(h[2], h[3]) as u64) | ((join(h[4], h[5]) as u64) << 32),
                                   pos: join(h[6], h[7]), tail: h.len() >= 9 && h[8] != 0.0 },
-            23 => Op::RestoreSpill { lane: u(1), key: (join(h[2], h[3]) as u64) | ((join(h[4], h[5]) as u64) << 32) },
-            24 => Op::SpillJoin { lane: u(1) },
+            23 => Op::RestoreSpill { lane: u(1), key: (join(h[2], h[3]) as u64) | ((join(h[4], h[5]) as u64) << 32),
+                                     pos: join(h[6], h[7]) },
             25 => Op::SpillDel { key: (join(h[1], h[2]) as u64) | ((join(h[3], h[4]) as u64) << 32) },
             c => bail!("unknown op code {c} in the serve header (head and node run different builds?)"),
         })
@@ -242,7 +240,7 @@ impl Op {
                      Op::SchemaMask { .. } => "schema_mask", Op::MemProbe { .. } => "mem_probe",
                      Op::KvMap { .. } => "kv_map", Op::KvUnmap { .. } => "kv_unmap",
                      Op::Spill { .. } => "spill", Op::SpillLane { .. } => "spill_lane", Op::RestoreSpill { .. } => "restore_spill",
-                     Op::SpillJoin { .. } => "spill_join", Op::SpillDel { .. } => "spill_del" }
+                     Op::SpillDel { .. } => "spill_del" }
     }
 }
 
@@ -257,10 +255,8 @@ pub struct Done {
     pub snap_full: bool,
     /// leg CE3: the state carries the prompt tail (`TpSnap::tail`)
     pub snap_tail: bool,
-    /// leg SPILL1: 1 = this rank accepted/restored the spill op, 0 = it did not (the head falls back)
-    pub spill_ok: u8,
-    /// leg SPILL1: the position of the state a `RestoreSpill` put into the lane
-    pub restore_pos: usize,
+    /// Both ranks completed the disk op. A local I/O failure is an agreed cache miss.
+    pub spill_ok: bool,
     /// per-lane model positions after the op
     pub pos: Vec<usize>,
 }
@@ -371,11 +367,11 @@ impl<'a> TpServe<'a> {
         let start_pre = m.f.g.buf((n * 24 * 4).max(256)).expect("TpServe start_pre buffer");
         // leg SPILL1: the NVMe tier, only when the flags ask for it (absent = 540d75b's behaviour, byte for byte)
         let io = match opt("dsv41-kv-spill-dir") {
-            Some(dir) if !dir.is_empty() && dir != "unset" => {
+            Some(dir) if world == 2 && !dir.is_empty() => {
                 let gb = opt("dsv41-kv-spill-gb").and_then(|v| v.parse::<u64>().ok()).unwrap_or(super::spill_io::MAX_QUOTA_GB)
                     .clamp(1, super::spill_io::MAX_QUOTA_GB);
                 let mb = opt("dsv41-kv-spill-bounce-mb").and_then(|v| v.parse::<usize>().ok()).unwrap_or(32).clamp(4, 64);
-                match super::spill_io::SpillIo::new(std::sync::Arc::clone(&m.f.g.dev), std::path::PathBuf::from(&dir), mb << 20, n) {
+                match super::spill_io::SpillIo::new(std::path::PathBuf::from(&dir), mb << 20) {
                     Ok(x) => {
                         crate::reprintln!("dsv41 kv spill: rank {rank} tier ON at {dir} (quota {gb} GB, bounce {mb} MiB, O_DIRECT)");
                         Some(x)
@@ -501,115 +497,23 @@ impl<'a> TpServe<'a> {
             Op::KvMap { lane, rows } => self.apply_kv_extent(lane, Some(rows as usize))?,
             Op::KvUnmap { lane } => self.apply_kv_extent(lane, None)?,
             Op::Spill { id, key } => {
-                let io = self.io.as_ref().context("spill: the NVMe tier is off on this rank")?;
-                let s = self.snaps.remove(&id).with_context(|| format!("spill: no state {id} on rank {}", self.rank))?;
-                let (rings, srcs, addrs) = s.spill_parts();
-                let tail_len = s.tail.as_ref().map_or(0, |b| b.bytes);
-                let mut h = super::spill_io::Header {
-                    build_key: super::spill_io::build_key(),
-                    model_key: super::spill_io::model_key(&self.m.cfg, self.m.world, self.m.lanes.len()),
-                    rank: self.rank as u32, world: self.m.world as u32, pos: s.pos as u64,
-                    kind: u8::from(s.kind != StateKind::Full), tail: u8::from(s.tail.is_some()),
-                    full: u8::from(s.kind == StateKind::Full), rule: crate::dsv41::serve::prefix::attn_rule(),
-                    min_suffix: crate::dsv41::ced::schedule::snapshot_label(self.m.cfg, self.mode, s.kind) as u64,
-                    ..Default::default()
-                };
-                let m = super::spill_io::Meta { hist: s.hist.clone(), vl: s.vl_types.clone(), rings, srcs, spans: Vec::new() };
-                super::spill_io::seal_header(&mut h, &m, tail_len);
-                let tail_addr = s.tail.as_ref().map(|b| b.ptr());
-                let (mem, tail) = s.into_buffers();
-                let mut keep = vec![mem];
-                if let Some(t) = tail { keep.push(t); }
-                io.submit(super::spill_io::Job::Write { key, header: h, meta: m, addrs, tail: tail_addr, lane: None, keep })?;
-                d.spill_ok = 1;
+                let local = self.write_spilled_snap(id, key);
+                d.spill_ok = self.vote_spill(21, key, local)?;
             }
             Op::SpillLane { lane, key, pos, tail } => {
-                let io = self.io.as_ref().context("spill_lane: the NVMe tier is off on this rank")?;
-                let pos = pos as usize;
-                ensure!(self.m.lanes[lane].pos == pos, "spill_lane at {pos}: lane {lane} holds {} positions", self.m.lanes[lane].pos);
-                self.m.kv_pool_require_rows(lane, pos)?;
-                let (rings, srcs, addrs, _lens) = self.m.lane_spill_parts(lane)?;
-                let kind = self.m.lanes[lane].kind;
-                let mut tail_addr = None;
-                let mut tail_len = 0usize;
-                if tail && self.tap_owner[lane] == Some(pos) && kind == StateKind::Full {
-                    let (tb, ld) = self.sp.taps_lane(&self.m, lane);
-                    tail_len = pos.min(super::spec::TAP_ROWS) * ld * 2;
-                    tail_addr = Some(tb);
-                }
-                let ln = &self.m.lanes[lane];
-                let mut h = super::spill_io::Header {
-                    build_key: super::spill_io::build_key(),
-                    model_key: super::spill_io::model_key(&self.m.cfg, self.m.world, self.m.lanes.len()),
-                    rank: self.rank as u32, world: self.m.world as u32, pos: pos as u64,
-                    kind: u8::from(kind != StateKind::Full), tail: u8::from(tail_addr.is_some()),
-                    full: u8::from(kind == StateKind::Full), rule: crate::dsv41::serve::prefix::attn_rule(),
-                    min_suffix: crate::dsv41::ced::schedule::snapshot_label(self.m.cfg, self.mode, kind) as u64,
-                    ..Default::default()
-                };
-                let m = super::spill_io::Meta { hist: ln.hist[..pos.min(ln.hist.len())].to_vec(),
-                                               vl: ln.vl_types[..pos.min(ln.vl_types.len())].to_vec(), rings, srcs, spans: Vec::new() };
-                super::spill_io::seal_header(&mut h, &m, tail_len);
-                io.submit(super::spill_io::Job::Write { key, header: h, meta: m, addrs, tail: tail_addr, lane: Some(lane), keep: Vec::new() })?;
-                d.spill_ok = 1;
+                let local = self.write_spilled_lane(lane, key, pos as usize, tail);
+                d.spill_ok = self.vote_spill(22, key, local)?;
             }
-            Op::RestoreSpill { lane, key } => {
-                let io = self.io.as_ref().context("restore_spill: the NVMe tier is off on this rank")?;
-                let path = io.path(key);
-                let (h, m) = match super::spill_io::read_header(&path) {
-                    Ok(x) => x,
-                    Err(e) => {
-                        crate::reprintln!("dsv41 kv spill: rank {} cannot read {key:016x} ({e:#}); miss", self.rank);
-                        d.spill_ok = 0;
-                        return Ok(d);
-                    }
-                };
-                let want_model = super::spill_io::model_key(&self.m.cfg, self.m.world, self.m.lanes.len());
-                if h.build_key != super::spill_io::build_key() || h.model_key != want_model
-                    || h.rank as usize != self.rank || h.world as usize != self.m.world
-                    || h.pos as usize > self.m.cfg.max_pos {
-                    crate::reprintln!("dsv41 kv spill: rank {} rejects {key:016x} (build/model/rank/pos mismatch); miss", self.rank);
-                    d.spill_ok = 0;
-                    return Ok(d);
+            Op::RestoreSpill { lane, key, pos } => {
+                let local = self.read_spilled_lane(lane, key, pos as usize);
+                d.spill_ok = self.vote_spill(23, key, local)?;
+                if d.spill_ok {
+                    crate::reprintln!("dsv41 kv spill: rank {} restored {key:016x} at {pos} into lane {lane}", self.rank);
                 }
-                let (_, _, addrs, lens) = self.m.lane_spill_parts(lane)?;
-                if lens != super::spill_io::region_lens(&m) {
-                    crate::reprintln!("dsv41 kv spill: rank {} rejects {key:016x} (lane geometry differs); miss", self.rank);
-                    d.spill_ok = 0;
-                    return Ok(d);
-                }
-                let ld = self.m.cfg.dspark_targets.len() * self.m.cfg.hidden;
-                let want_tail = (h.pos as usize).min(super::spec::TAP_ROWS) * ld * 2;
-                if super::spill_io::align(want_tail) as u64 != h.tail_bytes {
-                    crate::reprintln!("dsv41 kv spill: rank {} rejects {key:016x} (tail {} != {want_tail}); miss", self.rank, h.tail_bytes);
-                    d.spill_ok = 0;
-                    return Ok(d);
-                }
-                let tail_buf = if h.tail_bytes > 0 { Some(self.m.f.g.buf(want_tail.max(256))?) } else { None };
-                let okflag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-                io.submit(super::spill_io::Job::Read { key, header: h.clone(), meta: m.clone(), dsts: addrs,
-                    tail_dst: tail_buf.as_ref().map(|b| b.ptr()), lane: Some(lane), ok: std::sync::Arc::clone(&okflag) })?;
-                io.wait_lane(lane);
-                if !okflag.load(std::sync::atomic::Ordering::Acquire) {
-                    crate::reprintln!("dsv41 kv spill: rank {} failed to restore {key:016x}; miss", self.rank);
-                    d.spill_ok = 0;
-                    return Ok(d);
-                }
-                let srcs_g: Vec<(usize, usize)> = m.srcs.iter().map(|s| (s.layer as usize, s.groups as usize)).collect();
-                let kind = if h.kind == 0 { StateKind::Full } else { StateKind::Encoder };
-                self.m.restore_meta(lane, h.pos as usize, kind, m.hist.clone(), m.vl.clone(), &srcs_g)?;
-                self.lane_tail[lane] = tail_buf.map(|b| (h.pos as usize, b));
-                self.tap_owner[lane] = None;
-                self.has_start_row[lane] = false;
-                self.sp.host[lane] = DsLane::default();
-                if let Some(c) = self.sp.copy.as_mut() { c.invalidate_lane(lane); }
-                self.sp.cpv.reset_lane(lane);
-                self.pf_origin[lane] = None;
-                d.restore_pos = h.pos as usize;
-                d.spill_ok = 1;
             }
-            Op::SpillJoin { lane } => { if let Some(io) = self.io.as_ref() { io.wait_lane(lane); } }
-            Op::SpillDel { key } => { if let Some(io) = self.io.as_ref() { io.submit(super::spill_io::Job::Delete { key })?; } }
+            Op::SpillDel { key } => {
+                if let Some(io) = self.io.as_ref() { io.delete(key); }
+            }
             Op::Shutdown => {}
             Op::SetVl { lane, len } => {
                 let words = self.m.bcast_tokens(if self.rank == 0 { Some(toks.context("the head must give packed vl_types")?.to_vec()) } else { None })?;
@@ -902,6 +806,92 @@ impl<'a> TpServe<'a> {
         Ok(d)
     }
 
+    /// A recoverable local error still votes. Only a transport/protocol failure aborts TP.
+    fn vote_spill(&self, op: u32, key: u64, local: Result<()>) -> Result<bool> {
+        if let Err(e) = &local {
+            crate::reprintln!("dsv41 kv spill: rank {} op {op} key {key:016x} failed: {e:#}", self.rank);
+        }
+        let receipt = [op, key as u32, (key >> 32) as u32, u32::from(local.is_ok())];
+        let peer = crate::net::exchange_u32s(&receipt, 8).context("dsv41 KV spill vote")?;
+        let ok = spill_receipts_ok(receipt, &peer)?;
+        if !ok {
+            if let Some(io) = self.io.as_ref() { io.delete(key); }
+        }
+        Ok(ok)
+    }
+
+    fn write_spilled_snap(&mut self, id: u32, key: u64) -> Result<()> {
+        let s = self.snaps.remove(&id).with_context(|| format!("no snapshot {id}"))?;
+        let io = self.io.as_mut().context("the NVMe tier is off on this rank")?;
+        let (rings, srcs, addrs) = s.spill_parts();
+        let m = super::spill_io::Meta {
+            hist: s.hist.clone(), vl: s.vl_types.clone(), rings, srcs, spans: Vec::new(),
+        };
+        let mut h = spill_header(&self.m, self.mode, s.pos, s.kind);
+        let tail_len = s.tail.as_ref().map_or(0, |b| b.bytes);
+        let tail = s.tail.as_ref().map(|b| b.ptr());
+        h.tail = u8::from(tail.is_some());
+        super::spill_io::seal_header(&mut h, &m, tail_len);
+        io.write(self.m.f.g.stream, key, &h, &m, &addrs, tail)
+    }
+
+    fn write_spilled_lane(&mut self, lane: usize, key: u64, pos: usize, want_tail: bool) -> Result<()> {
+        let io = self.io.as_mut().context("the NVMe tier is off on this rank")?;
+        let ln = self.m.lanes.get(lane).context("spill: invalid lane")?;
+        ensure!(ln.pos == pos && ln.hist.len() == pos, "spill: lane {lane} does not hold {pos} committed tokens");
+        let (rings, srcs, addrs) = self.m.lane_spill_parts(lane, pos, None)?;
+        let (tail, tail_len) = if want_tail {
+            ensure!(self.tap_owner[lane] == Some(pos) && ln.kind == StateKind::Full, "spill: missing prompt tail taps");
+            let (addr, ld) = self.sp.taps_lane(&self.m, lane);
+            (Some(addr), pos.min(super::spec::TAP_ROWS) * ld * 2)
+        } else {
+            (None, 0)
+        };
+        let m = super::spill_io::Meta {
+            hist: ln.hist.clone(), vl: ln.vl_types[..pos.min(ln.vl_types.len())].to_vec(), rings, srcs, spans: Vec::new(),
+        };
+        let mut h = spill_header(&self.m, self.mode, pos, ln.kind);
+        h.tail = u8::from(tail.is_some());
+        super::spill_io::seal_header(&mut h, &m, tail_len);
+        // Same model stream, and the write completes before any following op can change a ring or frontier.
+        io.write(self.m.f.g.stream, key, &h, &m, &addrs, tail)
+    }
+
+    fn read_spilled_lane(&mut self, lane: usize, key: u64, pos: usize) -> Result<()> {
+        let io = self.io.as_mut().context("the NVMe tier is off on this rank")?;
+        let (file, h, m) = io.open(key)?;
+        let ln = self.m.lanes.get(lane).context("restore spill: invalid lane")?;
+        ensure!(ln.pos == 0 && pos > 0 && pos <= self.m.cfg.max_pos, "restore spill: invalid destination or position");
+        ensure!(h.build_key == super::spill_io::build_key()
+                && h.model_key == super::spill_io::model_key(&self.m.cfg, self.m.world, self.m.lanes.len())
+                && h.rank as usize == self.rank && h.world as usize == self.m.world
+                && h.pos == pos as u64 && m.hist.len() == pos && m.vl.len() <= pos
+                && h.rule == crate::dsv41::serve::prefix::attn_rule() && h.kind <= 1 && h.tail <= 1,
+                "restore spill: build/model/rank/position metadata mismatch");
+        let (rings, _, addrs) = self.m.lane_spill_parts(lane, pos, Some(&m.srcs))?;
+        ensure!(rings == m.rings, "restore spill: ring geometry differs");
+        let want_tail = if h.tail == 1 {
+            let ld = self.m.cfg.dspark_targets.len() * self.m.cfg.hidden;
+            pos.min(super::spec::TAP_ROWS) * ld * 2
+        } else {
+            0
+        };
+        ensure!(h.tail_bytes == want_tail as u64, "restore spill: tail length differs");
+        let tail = if want_tail == 0 { None } else { Some(self.m.f.g.buf(want_tail)?) };
+        io.read(self.m.f.g.stream, key, &file, &h, &m, &addrs, tail.as_ref().map(|b| b.ptr()))?;
+        let srcs = m.srcs.iter().map(|s| (s.layer as usize, s.groups as usize)).collect::<Vec<_>>();
+        let kind = if h.kind == 0 { StateKind::Full } else { StateKind::Encoder };
+        self.m.restore_meta(lane, pos, kind, m.hist, m.vl, &srcs)?;
+        self.lane_tail[lane] = tail.map(|b| (pos, b));
+        self.tap_owner[lane] = None;
+        self.has_start_row[lane] = false;
+        self.sp.host[lane] = DsLane::default();
+        if let Some(c) = self.sp.copy.as_mut() { c.invalidate_lane(lane); }
+        self.sp.cpv.reset_lane(lane);
+        self.pf_origin[lane] = None;
+        Ok(())
+    }
+
     /// The node side: follow the head's ops until `Shutdown`.
     pub fn follow(&mut self, say: &mut dyn FnMut(String)) -> Result<()> {
         crate::net::pin_thread(5);
@@ -930,6 +920,24 @@ impl<'a> TpServe<'a> {
     pub fn head_op(&mut self, op: Op, toks: Option<&[u32]>) -> Result<Done> {
         self.m.bcast_small(&op.encode())?;
         self.exec(op, toks)
+    }
+}
+
+fn spill_receipts_ok(local: [u32; 4], peer: &[u32]) -> Result<bool> {
+    ensure!(peer.len() == local.len() && peer[..3] == local[..3] && peer[3] <= 1,
+            "dsv41 KV spill: mismatched TP receipt, local {local:?}, peer {peer:?}");
+    Ok(local[3] == 1 && peer[3] == 1)
+}
+
+fn spill_header(m: &TpModel<'_>, mode: CedMode, pos: usize, kind: StateKind) -> super::spill_io::Header {
+    super::spill_io::Header {
+        build_key: super::spill_io::build_key(),
+        model_key: super::spill_io::model_key(&m.cfg, m.world, m.lanes.len()),
+        rank: m.rank as u32, world: m.world as u32, pos: pos as u64,
+        kind: u8::from(kind != StateKind::Full), full: u8::from(kind == StateKind::Full),
+        rule: crate::dsv41::serve::prefix::attn_rule(),
+        min_suffix: schedule::snapshot_label(m.cfg, mode, kind) as u64,
+        ..Default::default()
     }
 }
 
@@ -1793,7 +1801,7 @@ impl Forward for TpForward<'_, '_> {
     fn prefill_lookahead(&mut self, lane: usize, next: &[u32]) {
         if let Some(a) = self.pf_ahead.get_mut(lane) { a.clear(); a.extend_from_slice(next); }
     }
-    fn force(&mut self, lane: usize, drop: usize, tok: u32) -> Result<()> { self.spill_join(lane)?; self.op(Op::Force { lane, drop, tok }, None).map(|_| ()) }
+    fn force(&mut self, lane: usize, drop: usize, tok: u32) -> Result<()> { self.op(Op::Force { lane, drop, tok }, None).map(|_| ()) }
     fn lane_pos(&self, lane: usize) -> Option<usize> { self.s.m.lanes.get(lane).map(|l| l.pos) }
 
     fn kv_pool_enabled(&self) -> bool { self.s.m.kv_pool_free_pages().is_some() }
@@ -2086,7 +2094,6 @@ impl Forward for TpForward<'_, '_> {
 
     fn restore(&mut self, lane: usize, snap: &Snapshot) -> Result<()> {
         let h = snap.data.downcast_ref::<SnapHandle>().context("restore: a foreign snapshot")?;
-        self.spill_join(lane)?;
         self.op(Op::Restore { lane, id: h.id }, None)?;
         Ok(())
     }
@@ -2096,19 +2103,24 @@ impl Forward for TpForward<'_, '_> {
 
     fn spill_state(&mut self, snap: &Snapshot, key: u64) -> Result<bool> {
         let h = snap.data.downcast_ref::<SnapHandle>().context("spill_state: a foreign snapshot")?;
-        Ok(self.op(Op::Spill { id: h.id, key }, None)?.spill_ok == 1)
+        Ok(self.op(Op::Spill { id: h.id, key }, None)?.spill_ok)
     }
 
     fn spill_lane(&mut self, lane: usize, key: u64, pos: usize, want_tail: bool) -> Result<bool> {
-        Ok(self.op(Op::SpillLane { lane, key, pos: pos as u32, tail: want_tail }, None)?.spill_ok == 1)
+        Ok(self.op(Op::SpillLane { lane, key, pos: pos as u32, tail: want_tail }, None)?.spill_ok)
     }
 
-    fn restore_spilled(&mut self, lane: usize, key: u64) -> Result<Option<usize>> {
-        let d = self.op(Op::RestoreSpill { lane, key }, None)?;
-        if d.spill_ok == 1 {
-            crate::reprintln!("dsv41 kv spill: restored {key:016x} at {} into lane {lane} on every rank", d.restore_pos);
-            Ok(Some(d.restore_pos))
-        } else { Ok(None) }
+    fn restore_spilled(&mut self, lane: usize, key: u64, pos: usize) -> Result<Option<usize>> {
+        let d = self.op(Op::RestoreSpill { lane, key, pos: pos as u32 }, None)?;
+        if d.spill_ok {
+            crate::reprintln!("dsv41 kv spill: restored {key:016x} at {pos} into lane {lane} on every rank");
+            Ok(Some(pos))
+        } else {
+            // A peer may have copied some or all of the state. Reset every rank, keeping the
+            // request's KV mapping so another restore or a cold prefill can use it.
+            self.op(Op::Release { lane }, None)?;
+            Ok(None)
+        }
     }
 
     fn can_resume_disk(&self, state_pos: usize, tail: bool, at: usize, prompt_len: usize) -> Result<()> {
@@ -2119,16 +2131,10 @@ impl Forward for TpForward<'_, '_> {
 
     fn spill_delete(&mut self, key: u64) -> Result<()> { self.op(Op::SpillDel { key }, None).map(|_| ()) }
 
-    fn spill_join(&mut self, lane: usize) -> Result<()> {
-        if self.s.io.is_some() && !self.dead { self.op(Op::SpillJoin { lane }, None)?; }
-        Ok(())
-    }
-
     fn truncate(&mut self, lane: usize, to: usize) -> Result<()> {
         let pos = self.s.m.lanes.get(lane).map_or(0, |l| l.pos);
         ensure!(to <= pos && pos - to <= self.s.m.cfg.backtrack(),
                 "truncate: lane {lane} at {pos} -> {to} exceeds backtrack {}", self.s.m.cfg.backtrack());
-        self.spill_join(lane)?;
         self.op(Op::Truncate { lane, pos: to as u32 }, None).map(|_| ())
     }
 
@@ -2136,7 +2142,6 @@ impl Forward for TpForward<'_, '_> {
         self.pf_vl[lane] = None;
         if self.dead { return; }
         let _ = self.flush_frees();
-        let _ = self.spill_join(lane);
         if self.op(Op::Release { lane }, None).is_ok() && self.s.m.kv_pool_mapped_rows(lane).is_some_and(|rows| rows > 0) {
             let _ = self.op(Op::KvUnmap { lane }, None);
         }
@@ -2222,8 +2227,22 @@ mod tests {
     }
 
     #[test]
+    fn spill_receipts_require_both_ranks_and_the_same_operation_and_key() {
+        let ok = [23, 0x1234, 0xfedc, 1];
+        let miss = [23, 0x1234, 0xfedc, 0];
+        assert!(spill_receipts_ok(ok, &ok).unwrap());
+        assert!(!spill_receipts_ok(ok, &miss).unwrap());
+        assert!(!spill_receipts_ok(miss, &ok).unwrap());
+        assert!(!spill_receipts_ok(miss, &miss).unwrap());
+        assert!(spill_receipts_ok(ok, &[22, 0x1234, 0xfedc, 1]).is_err());
+        assert!(spill_receipts_ok(ok, &[23, 0x1234, 0xfedd, 1]).is_err());
+    }
+
+    #[test]
     fn op_headers_round_trip_exactly() {
-        let ops = [Op::Nop, Op::Shutdown, Op::KvMap { lane: 3, rows: 1_048_576 }, Op::KvUnmap { lane: 3 },
+        let ops = [Op::Nop, Op::Shutdown,
+                   Op::RestoreSpill { lane: 3, pos: 304_356, key: 0xfedc_ba98_7654_3210 },
+                   Op::KvMap { lane: 3, rows: 1_048_576 }, Op::KvUnmap { lane: 3 },
                    Op::Prefill { lane: 3, taps: true, total: 262_143, first: true, full_at: 261_888, ahead: 2_176 }, Op::Prefill { lane: 0, taps: false, total: 9, first: false, full_at: 0, ahead: 0 },
                    Op::Force { lane: 2, drop: 5, tok: 128_821 }, Op::Cut { lane: 1, top_k: 40, top_p: 0.9, min_p: 0.05 }, Op::Cut { lane: 3, top_k: 0, top_p: 1.0, min_p: 0.0 },
                    Op::Start { lane: 2, temp: 0.7, seed: 0xDEAD_BEEF_0123_4567, pen: [0.5, -0.25, 1.1], suppress_eos: true },

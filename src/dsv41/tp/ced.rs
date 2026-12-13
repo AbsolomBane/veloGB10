@@ -1003,43 +1003,44 @@ impl TpSnap {
         }
         (rings, srcs, addrs)
     }
-
-    /// Leg SPILL1: give up the state's device buffers (the writer keeps them alive until it is done).
-    pub fn into_buffers(self) -> (crate::dsv41::fwd::dev::Buf, Option<crate::dsv41::fwd::dev::Buf>) { (self.mem, self.tail) }
 }
 
 impl TpModel<'_> {
-    /// Leg SPILL1: the lane's live state as a spill layout (region lengths, device addresses) without allocating
-    /// anything: the rings and frontiers are the volatile part, the three planes are append-only by position.
-    pub fn lane_spill_parts(&self, lane: usize) -> Result<(Vec<(u64, u64)>, Vec<crate::dsv41::tp::spill_io::SrcLens>, Vec<u64>, Vec<usize>)> {
+    /// Describe live lane regions or validate the disk geometry against an empty destination lane.
+    pub(super) fn lane_spill_parts(&self, lane: usize, pos: usize, saved: Option<&[super::spill_io::SrcLens]>)
+        -> Result<(Vec<(u64, u64)>, Vec<super::spill_io::SrcLens>, Vec<u64>)> {
+        self.kv_pool_require_rows(lane, pos)?;
         let ln = self.lanes.get(lane).context("spill: invalid lane")?;
         let mut rings = Vec::with_capacity(ln.win.len());
-        let mut lens = Vec::new();
         let mut addrs = Vec::new();
         for w in &ln.win {
             rings.push((w.ring_q.bytes as u64, w.ring_s.bytes as u64));
-            lens.push(w.ring_q.bytes); addrs.push(w.ring_q.ptr());
-            lens.push(w.ring_s.bytes); addrs.push(w.ring_s.ptr());
+            addrs.extend([w.ring_q.ptr(), w.ring_s.ptr()]);
         }
         let mut keys: Vec<usize> = ln.src.keys().copied().collect();
         keys.sort_unstable();
+        ensure!(saved.is_none_or(|srcs| srcs.len() == keys.len()), "spill: source count differs");
         let mut srcs = Vec::with_capacity(keys.len());
-        for &s in &keys {
-            let st = &ln.src[&s];
-            let n = st.n_groups;
+        for (i, &layer) in keys.iter().enumerate() {
+            let st = &ln.src[&layer];
+            let groups = saved.map_or(st.n_groups as u64, |srcs| srcs[i].groups);
+            ensure!(groups <= (pos / st.ratio.max(1) as usize) as u64,
+                    "spill: source {layer} has too many groups for position {pos}");
             let front = st.front.as_ref().map(|(a, b)| (a.bytes as u64, b.bytes as u64));
-            if let Some((a, b)) = &st.front { lens.push(a.bytes); addrs.push(a.ptr()); lens.push(b.bytes); addrs.push(b.ptr()); }
-            srcs.push(crate::dsv41::tp::spill_io::SrcLens { layer: s as u64, groups: n as u64,
-                kv: (n * 288) as u64, iq: (n * 64) as u64, is: (n * 4) as u64, front });
+            if let Some((a, b)) = &st.front { addrs.extend([a.ptr(), b.ptr()]); }
+            let src = super::spill_io::SrcLens {
+                layer: layer as u64, groups, kv: groups * 288, iq: groups * 64, is: groups * 4, front,
+            };
+            ensure!(src.kv <= st.kv_main.bytes as u64 && src.iq <= st.iq.bytes as u64 && src.is <= st.is.bytes as u64,
+                    "spill: source {layer} exceeds lane capacity");
+            ensure!(saved.is_none_or(|srcs| srcs[i] == src), "spill: source {layer} geometry differs");
+            srcs.push(src);
         }
-        for &s in &keys {
-            let st = &ln.src[&s];
-            let n = st.n_groups;
-            lens.push(n * 288); addrs.push(st.kv_main.ptr());
-            lens.push(n * 64); addrs.push(st.iq.ptr());
-            lens.push(n * 4); addrs.push(st.is.ptr());
+        for layer in keys {
+            let st = &ln.src[&layer];
+            addrs.extend([st.kv_main.ptr(), st.iq.ptr(), st.is.ptr()]);
         }
-        Ok((rings, srcs, addrs, lens))
+        Ok((rings, srcs, addrs))
     }
 
     /// Leg SPILL1: make `lane` hold the state a spill file describes (its payload is already in the lane's buffers).

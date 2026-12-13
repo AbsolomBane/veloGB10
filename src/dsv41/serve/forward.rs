@@ -202,13 +202,11 @@ pub trait Forward {
     fn spill_lane(&mut self, _lane: usize, _key: u64, _pos: usize, _want_tail: bool) -> Result<bool> { Ok(false) }
     /// Restore a disk state into `lane`; `Some(state_pos)` = restored (the caller truncates to its own `at` when
     /// that is lower), `None` = every rank released the lane and the request must cold-prefill.
-    fn restore_spilled(&mut self, _lane: usize, _key: u64) -> Result<Option<usize>> { Ok(None) }
+    fn restore_spilled(&mut self, _lane: usize, _key: u64, _pos: usize) -> Result<Option<usize>> { Ok(None) }
     /// The forward's own check on a disk state before it is restored (the RAM tier's `can_resume`).
     fn can_resume_disk(&self, _state_pos: usize, _tail: bool, _at: usize, _prompt_len: usize) -> Result<()> { Ok(()) }
     /// Delete a spilled state's files on every rank.
     fn spill_delete(&mut self, _key: u64) -> Result<()> { Ok(()) }
-    /// Wait for `lane`'s pending spill/restore before its pages are reused.
-    fn spill_join(&mut self, _lane: usize) -> Result<()> { Ok(()) }
     /// Whether the NVMe tier is on (the engine only drains/spills when it is).
     fn spill_enabled(&self) -> bool { false }
     /// A forward that failed in a way that leaves it unusable says so: the lane loop stops.
