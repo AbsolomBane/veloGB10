@@ -50,6 +50,14 @@ pub struct RowOut {
 /// a prompt whose last few tokens changed, or a short extension of it.
 pub struct Snapshot { pub pos: usize, pub bytes: u64, pub data: Box<dyn Any + Send>, pub min_suffix: usize, pub tail: bool }
 
+/// Admission into the shared live-lane KV pool, before a request owns a lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvPoolAdmission {
+    Ready,
+    Wait,
+    Impossible,
+}
+
 pub trait Forward {
     fn vocab(&self) -> usize;
     /// Lanes the forward holds state for.
@@ -117,6 +125,11 @@ pub trait Forward {
     }
     /// The lane is free; its state may be dropped.
     fn release(&mut self, lane: usize);
+    fn kv_pool_enabled(&self) -> bool { false }
+    /// Check the full mapped extent needed for admission without changing the pool.
+    fn kv_pool_admission(&self, _lane: usize, _rows: usize) -> KvPoolAdmission { KvPoolAdmission::Ready }
+    /// Map through the exclusive row extent. A capacity refusal returns false without changing lane state.
+    fn kv_pool_ensure(&mut self, _lane: usize, _rows: usize) -> Result<bool> { Ok(true) }
     /// JSON-schema constrained decoding bitset for `lane` (`bits = None` while deferred/unmasked; `nospec` disables speculation).
     fn set_schema_mask(&mut self, _lane: usize, _bits: Option<&[u32]>, _nospec: bool) -> Result<()> { Ok(()) }
     // ---- the round-based forward (leg SE): speculation draws its own tokens ----
@@ -159,7 +172,7 @@ pub trait Forward {
     fn refresh_prefix_tail_allowance(&mut self, _pool_bytes: u64, _tail_bytes: u64) -> Option<u64> { None }
     /// Live byte limit for a pending snapshot, including the pool bytes that can be evicted first.
     /// Zero means refuse the copy; None keeps the ordinary reserved-snapshot policy.
-    fn prefix_snapshot_budget(&mut self, _pool_bytes: u64, _pos: usize, _bytes: u64) -> Option<u64> { None }
+    fn prefix_snapshot_budget(&mut self, _pool_bytes: u64, _pos: usize, _bytes: u64, _lanes: usize) -> Option<u64> { None }
     /// Leg MEM1: the device bytes a prefix state at `pos` positions takes (None = unknown: the engine takes it and the pool
     /// decides); the engine does not copy a state the pool has no room for.
     fn state_bytes(&self, _pos: usize) -> Option<u64> { None }
@@ -169,6 +182,33 @@ pub trait Forward {
     fn state_bytes_for(&self, pos: usize, _is_tail: bool) -> Option<u64> { self.state_bytes(pos) }
     /// Leg PFX2: flush any queued device snapshot frees (and trim the device pool when budget is tight) before allocating.
     fn flush_frees(&mut self) -> Result<()> { Ok(()) }
+    /// Leg PFX5: ask the other ranks to give freed device memory back before their next memory report (a TP node trims
+    /// at most once a second on its own), so the next live check reads what the last evictions freed on every rank.
+    /// Default: nothing to do.
+    fn trim_peers(&mut self) -> Result<()> { Ok(()) }
+    /// Leg PFX5: whether the last `prefix_snapshot_budget` reading was taken. A 0 from an unreadable or missing sample
+    /// means "unknown", and the prompt-end tail retry must not evict on it. Default: always known.
+    fn live_reading_known(&self) -> bool { true }
+    /// Leg PFX4: a snapshot the engine did not take. `reason` is one of "min-pos", "live-budget",
+    /// "prepare-insert", "post-eviction" (a refusal) or "duplicate" (a skip: an equal-or-stronger state
+    /// already covers it); `est` the bytes it needed, `budget` the governor's allowance at the decision,
+    /// `live` the real free bytes after evictions.
+    fn snapshot_refused(&mut self, _reason: &'static str, _est: u64, _budget: u64, _live: u64, _is_tail: bool) {}
+    // ---- leg SPILL1: the NVMe tier (`--dsv41-kv-spill-dir`) ----
+    /// Write the state the pool just evicted to NVMe on every rank. `snap` keeps the device buffer alive until
+    /// the write completes. True = every rank accepted it (the head may index it).
+    fn spill_state(&mut self, _snap: &Snapshot, _key: u64) -> Result<bool> { Ok(false) }
+    /// Write `lane`'s live state at `pos` straight to NVMe (a state the pool refused). True = accepted.
+    fn spill_lane(&mut self, _lane: usize, _key: u64, _pos: usize, _want_tail: bool) -> Result<bool> { Ok(false) }
+    /// Restore a disk state into `lane`; `Some(state_pos)` = restored (the caller truncates to its own `at` when
+    /// that is lower), `None` = every rank released the lane and the request must cold-prefill.
+    fn restore_spilled(&mut self, _lane: usize, _key: u64, _pos: usize) -> Result<Option<usize>> { Ok(None) }
+    /// The forward's own check on a disk state before it is restored (the RAM tier's `can_resume`).
+    fn can_resume_disk(&self, _state_pos: usize, _tail: bool, _at: usize, _prompt_len: usize) -> Result<()> { Ok(()) }
+    /// Delete a spilled state's files on every rank.
+    fn spill_delete(&mut self, _key: u64) -> Result<()> { Ok(()) }
+    /// The configured per-rank NVMe quota, when this forward has an active spill tier.
+    fn spill_quota(&self) -> Option<u64> { None }
     /// A forward that failed in a way that leaves it unusable says so: the lane loop stops.
     fn fatal(&self) -> bool { false }
     /// The lane loop is ending.

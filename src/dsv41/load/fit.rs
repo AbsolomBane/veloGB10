@@ -22,7 +22,7 @@
 //! (a wider TP).
 
 use crate::dsv41::config::Dsv41Config;
-use crate::dsv41::tp::mem;
+use crate::dsv41::tp::{kv_pool, mem};
 use anyhow::{bail, Result};
 
 pub const GIB: u64 = 1 << 30;
@@ -49,12 +49,14 @@ pub struct FitInput {
     pub floor: u64,
     /// the prefix pool's asked budget (reported, never capped here: the governor sizes it at run time)
     pub pool: u64,
+    /// Committed physical bytes of the opt-in shared position pool on this rank.
+    pub kv_pool_bytes: Option<u64>,
 }
 
 impl FitInput {
     /// A posture planned for a box that is not this one (the dry run): its memory minus `OTHERS`, the default floor.
     pub fn planned(weights: u64, lanes: usize, max_seq_len: usize, chunk: usize, engram_cache_mib: u64, mem_total: u64, world: usize) -> FitInput {
-        FitInput { weights, lanes, max_seq_len, chunk, engram_cache_mib, mem_total, world, avail: mem_total.saturating_sub(OTHERS), floor: 5_000_000_000, pool: 0 }
+        FitInput { weights, lanes, max_seq_len, chunk, engram_cache_mib, mem_total, world, avail: mem_total.saturating_sub(OTHERS), floor: 5_000_000_000, pool: 0, kv_pool_bytes: None }
     }
 }
 
@@ -87,11 +89,26 @@ pub fn workspace(cfg: &Dsv41Config, world: usize, chunk: usize, cache_mib: u64) 
 /// Bytes of the resident set under `i` (the arithmetic above; the prefix pool excluded).
 pub fn total(cfg: &Dsv41Config, i: &FitInput, lanes: usize, ctx: usize, chunk: usize, cache_mib: u64) -> u64 {
     let rows = chunk.max(crate::dsv41::tp::fwd::HEAD_MAX);
-    i.weights + lanes as u64 * mem::lane_bytes(cfg, rows, ctx) + workspace(cfg, i.world, chunk, cache_mib)
+    i.weights + lane_and_pool_bytes(cfg, i, lanes, ctx, rows) + workspace(cfg, i.world, chunk, cache_mib)
 }
 
+fn lane_and_pool_bytes(cfg: &Dsv41Config, i: &FitInput, lanes: usize, ctx: usize, rows: usize) -> u64 {
+    let eager = mem::lane_bytes(cfg, rows, ctx);
+    match i.kv_pool_bytes {
+        Some(pool) => lanes as u64 * (eager - kv_pool::position_bytes(cfg, ctx)) + pool,
+        None => lanes as u64 * eager,
+    }
+}
+
+fn configured_kv_pool_bytes(world: usize, cfg: &Dsv41Config) -> Result<Option<u64>> {
+    let page = crate::kv_vmm::PAGE;
+    Ok(kv_pool::configured_bytes(world, cfg)?.map(|bytes| (bytes.div_ceil(page) * page) as u64))
+}
+
+fn margin(i: &FitInput) -> u64 { if i.kv_pool_bytes.is_some() { mem::RESERVE } else { MARGIN } }
+
 /// What the budget allows: what the box can give minus the floor and the margin.
-pub fn budget_of(i: &FitInput) -> u64 { i.avail.saturating_sub(i.floor).saturating_sub(MARGIN) }
+pub fn budget_of(i: &FitInput) -> u64 { i.avail.saturating_sub(i.floor).saturating_sub(margin(i)) }
 
 /// Fit `i` into the box, capping as the module doc says. Err only when nothing is left to cap.
 pub fn check(cfg: &Dsv41Config, i: &FitInput) -> Result<Fit> {
@@ -116,14 +133,16 @@ pub fn check(cfg: &Dsv41Config, i: &FitInput) -> Result<Fit> {
         // 4. the context
         let want = ctx;
         let step = (want / 16).max(1024);
-        while ctx > FLOOR_CTX && t(lanes, ctx, chunk, cache) > budget { ctx = (ctx.saturating_sub(step)).max(FLOOR_CTX); }
+        while i.kv_pool_bytes.is_none() && ctx > FLOOR_CTX && t(lanes, ctx, chunk, cache) > budget {
+            ctx = (ctx.saturating_sub(step)).max(FLOOR_CTX);
+        }
         if ctx != want { caps.push(("max-seq-len", want as u64, ctx as u64)); }
         let used = t(lanes, ctx, chunk, cache);
         if used > budget {
             bail!("the weights of this rank ({:.1} GiB) plus the smallest serving state ({:.1} GiB: one lane at {} tokens, a {} row chunk, a {} MiB Engram cache) are {:.1} GiB; this box can give {:.1} GiB ({:.1} GiB available - the {:.1} GB memory-watchdog floor - {:.1} GiB margin). \
 Nothing is left to cap: run on a wider TP (each doubling halves the weights per rank) or a smaller pack",
                   i.weights as f64 / GIB as f64, (used - i.weights) as f64 / GIB as f64, ctx, chunk, cache, used as f64 / GIB as f64, budget as f64 / GIB as f64,
-                  i.avail as f64 / GIB as f64, i.floor as f64 / 1e9, MARGIN as f64 / GIB as f64);
+                  i.avail as f64 / GIB as f64, i.floor as f64 / 1e9, margin(i) as f64 / GIB as f64);
         }
     }
     Ok(Fit { lanes, max_seq_len: ctx, chunk, engram_cache_mib: cache, total: t(lanes, ctx, chunk, cache), asked_total, budget, caps })
@@ -139,12 +158,20 @@ impl Fit {
         Some(format!("memory fit: the asked posture needs {:.1} GiB of the {:.1} GiB this box can give ({:.1} GiB available - the {:.1} GB memory-watchdog floor - {:.1} GiB margin); \
 capped {} so the boot needs {:.1} GiB; the prefix pool gets what is free at run time (about {:.1} GiB now)",
                      self.asked_total as f64 / GIB as f64, self.budget as f64 / GIB as f64, asked.avail as f64 / GIB as f64, asked.floor as f64 / 1e9,
-                     MARGIN as f64 / GIB as f64, parts.join(", "), self.total as f64 / GIB as f64, self.pool_room() as f64 / GIB as f64))
+                     margin(asked) as f64 / GIB as f64, parts.join(", "), self.total as f64 / GIB as f64, self.pool_room() as f64 / GIB as f64))
     }
     /// The breakdown line (debug level / dry run).
     pub fn line(&self, cfg: &Dsv41Config, i: &FitInput) -> String {
         let rows = self.chunk.max(crate::dsv41::tp::fwd::HEAD_MAX);
         let kv = mem::lane_bytes(cfg, rows, self.max_seq_len);
+        if let Some(pool) = i.kv_pool_bytes {
+            return format!("weights {:.2} GiB + {} lane(s) x {:.2} GiB fixed ({} row chunk) + {:.2} GiB shared KV pool + {:.2} GiB workspace = {:.2} GiB of {:.2} GiB budget; prefix pool room {:.2} GiB (asked {:.2} GiB)",
+                i.weights as f64 / GIB as f64, self.lanes,
+                (kv - kv_pool::position_bytes(cfg, self.max_seq_len)) as f64 / GIB as f64, rows,
+                pool as f64 / GIB as f64, workspace(cfg, i.world, self.chunk, self.engram_cache_mib) as f64 / GIB as f64,
+                self.total as f64 / GIB as f64, self.budget as f64 / GIB as f64,
+                self.pool_room() as f64 / GIB as f64, i.pool as f64 / GIB as f64);
+        }
         format!("weights {:.1} + {} lane(s) x {:.2} GiB ({} tokens, {} row chunk) + workspace {:.2} (arenas, frames, scratch, DSpark, Engram cache {} MiB + index, {} graphs, process) = {:.1} GiB \
 of the {:.1} GiB budget ({:.1} GiB available, {:.1} GiB memory); prefix pool room {:.1} GiB (asked {:.1} GiB)",
                 i.weights as f64 / GIB as f64, self.lanes, kv as f64 / GIB as f64, self.max_seq_len, rows, workspace(cfg, i.world, self.chunk, self.engram_cache_mib) as f64 / GIB as f64,
@@ -197,7 +224,8 @@ pub fn resolve_engram_cache_mib(dir: &std::path::Path, world: usize, lanes: usiz
     let weights = loaded_bytes(&c, &sel);
     let Some(mem_total) = mem_total() else { return def };
     let Some(avail) = mem::avail() else { return def };
-    let inp = FitInput { weights, lanes, max_seq_len: ctx, chunk, engram_cache_mib: 0, mem_total, world, avail, floor: mem::floor(), pool: 0 };
+    let kv_pool_bytes = configured_kv_pool_bytes(world, &c.cfg).ok().flatten();
+    let inp = FitInput { weights, lanes, max_seq_len: ctx, chunk, engram_cache_mib: 0, mem_total, world, avail, floor: mem::floor(), pool: 0, kv_pool_bytes };
     let base = total(&c.cfg, &inp, lanes.max(1), ctx, chunk, 0);
     let safe = avail.saturating_sub(48 * GIB).min(budget_of(&inp));
     let room_mib = (safe.saturating_sub(base) / (1024 * 1024)) * 85 / 100;
@@ -216,8 +244,10 @@ pub fn boot_check(dir: &std::path::Path, world: usize, lanes: usize, ctx: usize,
     let sel = super::plan::select(&c, &o, 0).context("the shard plan of rank 0")?;
     let weights = loaded_bytes(&c, &sel);
     let mem_total = mem_total().context("reading /proc/meminfo")?;
-    let avail = mem::avail().context("reading /proc/meminfo")? + mem::swap_reclaimable();
-    let inp = FitInput { weights, lanes, max_seq_len: ctx, chunk, engram_cache_mib: cache_mib, mem_total, world, avail, floor: mem::floor(), pool };
+    let kv_pool_bytes = configured_kv_pool_bytes(world, &c.cfg)?;
+    let avail = mem::avail().context("reading /proc/meminfo")?
+        + if kv_pool_bytes.is_some() { 0 } else { mem::swap_reclaimable() };
+    let inp = FitInput { weights, lanes, max_seq_len: ctx, chunk, engram_cache_mib: cache_mib, mem_total, world, avail, floor: mem::floor(), pool, kv_pool_bytes };
     let f = check(&c.cfg, &inp)?;
     super::metrics_rows::fit(lanes, f.lanes, ctx, f.max_seq_len, f.caps.len(), f.total, f.budget);
     mem::set_predicted(f.total);
@@ -249,7 +279,7 @@ mod tests {
     fn cfg() -> Dsv41Config { Dsv41Config::from_value(&test_config_json(), None).unwrap() }
     fn inp(weights_gib: f64, lanes: usize, ctx: usize, chunk: usize, avail_gib: f64) -> FitInput {
         FitInput { weights: (weights_gib * GIB as f64) as u64, lanes, max_seq_len: ctx, chunk, engram_cache_mib: 2048, mem_total: 122 * GIB, world: 2,
-                   avail: (avail_gib * GIB as f64) as u64, floor: 5_000_000_000, pool: 2 * GIB }
+                   avail: (avail_gib * GIB as f64) as u64, floor: 5_000_000_000, pool: 2 * GIB, kv_pool_bytes: None }
     }
 
     #[test]
@@ -263,6 +293,23 @@ mod tests {
         assert!(f.caps.is_empty(), "{:?}", f.caps);
         assert_eq!(f.budget, budget_of(&i));
         assert_eq!(f.pool_room(), f.budget - f.total);
+    }
+
+    #[test]
+    fn shared_kv_fit_charges_fixed_lanes_and_one_rounded_pool() {
+        let c = cfg();
+        let page = crate::kv_vmm::PAGE as u64;
+        let cap = 1_000_000_000u64.div_ceil(page) * page;
+        let mut i = inp(99.0, 4, 1 << 20, 2_560, 120.0);
+        i.kv_pool_bytes = Some(cap);
+        for lanes in 2..=4 {
+            let fixed_lane = 70_176_512;
+            assert_eq!(lane_and_pool_bytes(&c, &i, lanes, i.max_seq_len, i.chunk), cap + lanes as u64 * fixed_lane);
+            assert_eq!(lane_and_pool_bytes(&c, &i, lanes, i.max_seq_len / 2, i.chunk), cap + lanes as u64 * fixed_lane);
+        }
+        assert_eq!(budget_of(&i), i.avail - i.floor - mem::RESERVE);
+        let f = check(&c, &i).unwrap();
+        assert_eq!((f.lanes, f.max_seq_len), (4, 1 << 20));
     }
 
     #[test]

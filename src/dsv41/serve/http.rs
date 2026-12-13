@@ -18,7 +18,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use tokio::sync::mpsc;
 
-use super::api::{prepare, prepare_completion, ApiError, Prepared, ServeSettings};
+use super::api::{encode_text, prepare, prepare_completion, ApiError, Prepared, ServeSettings};
 use super::engine::{EngineHandle, Finish, Job, Out};
 use super::metrics as m;
 use super::output::{self as o, Assembler, Delta, Usage};
@@ -134,7 +134,15 @@ async fn tokenize(State(app): State<Arc<App>>, body: String) -> Response {
     } else {
         match v.get("prompt") {
             Some(serde_json::Value::String(t)) if t.is_empty() => Vec::new(),
-            Some(serde_json::Value::String(t)) => match a2.tok.encode(t, add_special) { Ok(x) => x, Err(e) => return tok_bad(format!("tokenization failed: {e}")) },
+            Some(serde_json::Value::String(t)) => {
+                let a3 = a2.clone();
+                let text = t.clone();
+                match tokio::task::spawn_blocking(move || encode_text(&a3.tok, &text, add_special, a3.settings.tok_reserve)).await {
+                    Ok(Ok(x)) => x,
+                    Ok(Err(e)) => return tok_bad(format!("tokenization failed: {}", e.message)),
+                    Err(_) => return tok_bad("tokenization panicked".into()),
+                }
+            }
             Some(serde_json::Value::Array(items)) => {
                 let vocab = app.tok.vocab_size();
                 let mut ids = Vec::with_capacity(items.len());
@@ -281,7 +289,15 @@ async fn completions(State(app): State<Arc<App>>, body: String) -> Response {
             for x in a { match x.as_u64() { Some(t) if t <= u32::MAX as u64 => ids.push(t as u32), _ => return bad("prompt: token ids (integers) or one string".into()) } }
             ids
         }
-        Some(serde_json::Value::String(s)) => match app.tok.encode(s, false) { Ok(t) => t, Err(e) => return bad(format!("tokenizer: {e:#}")) },
+        Some(serde_json::Value::String(s)) => {
+            let a2 = app.clone();
+            let text = s.clone();
+            match tokio::task::spawn_blocking(move || encode_text(&a2.tok, &text, false, a2.settings.tok_reserve)).await {
+                Ok(Ok(t)) => t,
+                Ok(Err(e)) => return bad(format!("tokenizer: {}", e.message)),
+                Err(_) => return bad("tokenization panicked".into()),
+            }
+        }
         _ => return bad("prompt: token ids (integers) or one string".into()),
     };
     if ids.len() < 2 { return bad("prompt: at least 2 tokens to score".into()); }

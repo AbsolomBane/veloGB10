@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 
-use super::forward::{Forward, PrefillItem, RowOut, StartItem, StepRow};
+use super::forward::{Forward, KvPoolAdmission, PrefillItem, RowOut, StartItem, StepRow};
 use super::metrics as m;
 use super::prefix::{snapshot_plan, PrefixPool};
 use super::sampler::{self, Sampling};
@@ -188,6 +188,16 @@ pub fn spawn(mut fwd: Box<dyn Forward + Send>, cfg: EngineCfg) -> EngineHandle {
 fn suppress_eos_now(job: &Job, gen: usize) -> bool { job.ignore_eos || gen < job.min_tokens }
 fn terminal(cfg: &EngineCfg, job: &Job, gen: usize, t: u32) -> bool { !suppress_eos_now(job, gen) && cfg.stop_ids.contains(&t) }
 
+fn new_prefix_pool(fwd: &dyn Forward, prefix: Option<(u64, usize)>) -> Option<PrefixPool> {
+    prefix.map(|(bytes, keep)| {
+        let mut pool = PrefixPool::new(bytes, keep);
+        if let Some(quota) = fwd.spill_quota() {
+            pool.enable_spill(quota);
+        }
+        pool
+    })
+}
+
 fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: Arc<AtomicUsize>, preparing: Arc<AtomicUsize>) {
     // Pin GPU engine loop to Cluster 0 Cortex-X925 (core 5): fast launch latency, off hot Cluster 1 & RDMA proxy cores.
     crate::net::pin_thread(5);
@@ -199,13 +209,15 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
     let n_lanes = cfg.lanes.min(fwd.lanes()).max(1);
     let mut lanes: Vec<Option<Lane>> = (0..n_lanes).map(|_| None).collect();
     let mut queue: VecDeque<(Job, std::time::Instant)> = VecDeque::new();
-    let mut pool = cfg.prefix.map(|(b, k)| PrefixPool::new(b, k));
+    let mut pool = new_prefix_pool(fwd, cfg.prefix);
     let mut pfx_pub = PoolPublished::default();
     let pool_budget = cfg.prefix.map_or(0, |p| p.0);
     fwd.want_sink(cfg.sink.enabled);
-    if let Some(p) = pool.as_mut() { govern(&mut *fwd, p, pool_budget); m::set(&m::PFX_BUDGET, p.budget()); }
+    if let Some(p) = pool.as_mut() { govern(&mut *fwd, p, pool_budget, 0); m::set(&m::PFX_BUDGET, p.budget()); }
     let max_seq = fwd.max_seq_len();
     let ba = batch_admit_mode();
+    let kv_pool = fwd.kv_pool_enabled();
+    let mut decode_waits_for_kv = false;
 
     'outer: loop {
         // ---- intake: block when completely idle, drain otherwise ----
@@ -216,7 +228,7 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
                 Ok(j) => queue.push_back((j, std::time::Instant::now())),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     m::set(&m::ACTIVE, 0);
-                    if let Some(p) = pool.as_mut() { govern(&mut *fwd, p, pool_budget); publish(p, &mut pfx_pub); }
+                    if let Some(p) = pool.as_mut() { govern(&mut *fwd, p, pool_budget, 0); publish(p, &mut pfx_pub); }
                     publish_kv(&*fwd, &lanes);
                     if let Err(e) = fwd.idle() { eprintln!("dsv41: the forward's idle call failed: {e:#}"); }
                     if fwd.fatal() { break 'outer; }
@@ -246,27 +258,66 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
             }
         }
         // leg MEM1: the prefix pool follows the box's free memory (it gives states back before the memory watchdog's floor)
-        if let Some(p) = pool.as_mut() { govern(&mut *fwd, p, pool_budget); }
+        if let Some(p) = pool.as_mut() { govern(&mut *fwd, p, pool_budget, lanes.iter().filter(|l| l.is_some()).count()); }
 
         // ---- admission ----
+        let mut admission_waits_for_kv = false;
         while let Some(li) = lanes.iter().position(|l| l.is_none()) {
+            if decode_waits_for_kv && lanes.iter().any(Option::is_some) { break; }
             let pick = crate::kelly_sched::pick_admission_idx(
                 queue.len(),
                 crate::kelly_sched::sched_policy(),
                 std::time::Instant::now(),
                 |i| (queue[i].0.prompt.len(), queue[i].1),
             );
-            let Some((job, _)) = pick.and_then(|idx| queue.remove(idx)) else { break };
+            let Some(idx) = pick else { break };
+            let mut kv_error = None;
+            let mut kv_reserved = false;
+            if kv_pool {
+                let job = &queue[idx].0;
+                let len = job.prompt.len();
+                if !job.cancel.load(Ordering::SeqCst) && !job.tx.is_closed() && len != 0 && len < max_seq {
+                    // Reserve the entire prompt before any restore or batch prefill. Initial verify
+                    // headroom keeps a just-admitted prompt from immediately blocking its own decode.
+                    let rows = if job.score { len } else { kv_round_extent(len, max_seq) };
+                    match fwd.kv_pool_admission(li, rows) {
+                        KvPoolAdmission::Wait => { admission_waits_for_kv = true; break; }
+                        KvPoolAdmission::Impossible => {
+                            kv_error = Some(format!("the shared KV pool cannot hold this {len}-token prompt and its required headroom"));
+                        }
+                        KvPoolAdmission::Ready => {
+                            fwd.release(li);
+                            match fwd.kv_pool_ensure(li, rows) {
+                                Ok(true) => kv_reserved = true,
+                                Ok(false) => { admission_waits_for_kv = true; break; }
+                                Err(e) => {
+                                    fwd.release(li);
+                                    kv_error = Some(format!("shared KV mapping failed: {e:#}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let (job, _) = queue.remove(idx).expect("selected job");
             waiting.fetch_sub(1, Ordering::SeqCst);
             m::dec(&m::WAITING);
-            if job.cancel.load(Ordering::SeqCst) || job.tx.is_closed() { m::inc(&m::REQ_CANCELLED); continue; }
+            if job.cancel.load(Ordering::SeqCst) || job.tx.is_closed() {
+                if kv_reserved { fwd.release(li); }
+                m::inc(&m::REQ_CANCELLED);
+                continue;
+            }
             if job.prompt.is_empty() || job.prompt.len() + 1 > max_seq {
                 let _ = job.tx.send(Out::Failed(format!("the prompt has {} tokens and the lane holds {max_seq}", job.prompt.len())));
                 continue;
             }
+            if let Some(e) = kv_error {
+                let _ = job.tx.send(Out::Failed(e));
+                continue;
+            }
             if job.score {
                 // score mode: one exact prefill in this lane, the log-probs back, the lane free again
-                fwd.release(li);
+                if !kv_pool { fwd.release(li); }
                 let _ = job.tx.send(Out::Admitted { cached: 0 });
                 m::inc(&m::SCORE_REQS);
                 match fwd.score(li, &job.prompt) {
@@ -286,6 +337,16 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
             }
         }
         m::set(&m::ACTIVE, lanes.iter().flatten().count() as u64);
+
+        // A temporary all-rank headroom refusal can also occur with every lane idle.
+        // Keep the request queued without polling the network or memory in a tight loop.
+        if admission_waits_for_kv && lanes.iter().all(Option::is_none) && !fwd.fatal() {
+            match rx.recv_timeout(std::time::Duration::from_millis(250)) {
+                Ok(j) => queue.push_back((j, std::time::Instant::now())),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break 'outer,
+            }
+        }
 
         // ---- cancellations ----
         for (li, slot) in lanes.iter_mut().enumerate() {
@@ -366,11 +427,14 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
 
         // ---- one decode step over the decoding lanes ----
         if fwd.rounds() {
-            let dec: Vec<(usize, usize)> = lanes.iter().enumerate().filter_map(|(i, l)| {
+            let mut dec: Vec<(usize, usize)> = lanes.iter().enumerate().filter_map(|(i, l)| {
                 let l = l.as_ref().filter(|l| l.pf_next >= l.job.prompt.len() && !l.need_start)?;
                 let sup = if l.job.ignore_eos { 6 } else { l.job.min_tokens.saturating_sub(l.gen).min(6) };
                 Some((i, sup))
             }).collect();
+            if kv_pool {
+                decode_waits_for_kv = prepare_kv_round(fwd, &mut lanes, &mut dec, max_seq);
+            }
             if !dec.is_empty() {
                 let mut mask_err = None;
                 for &(li, _) in &dec {
@@ -430,9 +494,45 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
     fwd.shutdown();
 }
 
+fn kv_round_extent(pos: usize, max_seq: usize) -> usize {
+    pos.saturating_add(crate::dsv41::gpu::dspark::WIDE_RPL).min(max_seq)
+}
+
+/// Keep lanes with pinned extents in this round. Give blocked lanes another chance when
+/// another request can still make progress or prefill. Only break a capacity deadlock.
+fn prepare_kv_round(
+    fwd: &mut dyn Forward,
+    lanes: &mut [Option<Lane>],
+    dec: &mut Vec<(usize, usize)>,
+    max_seq: usize,
+) -> bool {
+    let mut blocked = Vec::new();
+    dec.retain(|&(li, _)| {
+        let l = lanes[li].as_ref().expect("round lane");
+        let rows = kv_round_extent(fwd.lane_pos(li).unwrap_or(l.pos), max_seq);
+        match fwd.kv_pool_ensure(li, rows) {
+            Ok(true) => true,
+            Ok(false) => { blocked.push(li); false }
+            Err(e) => { fail_lane(fwd, lanes, li, &format!("shared KV mapping failed: {e:#}")); false }
+        }
+    });
+    let prefilling = lanes.iter().flatten().any(|l| l.pf_next < l.job.prompt.len() || l.need_start);
+    if dec.is_empty() && !prefilling && !fwd.fatal() {
+        if let Some(&li) = blocked.iter().max_by_key(|&&li| (lanes[li].as_ref().expect("blocked lane").admitted_at, li)) {
+            crate::reprintln!("dsv41: shared KV pool cannot grow any running lane; ending lane {li} with finish=length");
+            // Return capacity before doing any more prefix-pool work.
+            end_rounds(fwd, None, li, &mut lanes[li], Finish::Length);
+            lanes[li] = None;
+            fwd.release(li);
+        }
+    }
+    !blocked.is_empty()
+}
+
 /// Leg MEM1 / PFX2: the pool's budget from the forward's allowance (the box's free memory above the floor + reserve);
 /// any evicted device snapshots are freed and trimmed immediately so `MemAvailable` recovers before the next poll.
-fn govern(fwd: &mut dyn Forward, p: &mut PrefixPool, budget: u64) {
+fn govern(fwd: &mut dyn Forward, p: &mut PrefixPool, budget: u64, active: usize) {
+    crate::dsv41::tp::mem::set_active_lanes(active);
     govern_with(fwd, p, budget, crate::prefix_pool::uma_pressure_deficit_live);
 }
 
@@ -445,6 +545,7 @@ fn govern_with(fwd: &mut dyn Forward, p: &mut PrefixPool, budget: u64, uma_defic
             let target = p.bytes().saturating_sub(deficit);
             let ev = p.set_budget(target);
             if ev > 0 {
+                spill_drained(fwd, p);
                 crate::dsv41::tp::mem::pressure_evicted(ev);
                 if let Err(e) = fwd.flush_frees() { crate::reprintln!("dsv41: flush_frees after UMA pressure eviction failed: {e:#}"); }
             }
@@ -459,6 +560,7 @@ fn govern_with(fwd: &mut dyn Forward, p: &mut PrefixPool, budget: u64, uma_defic
 fn apply_governed_budget(fwd: &mut dyn Forward, pool: &mut PrefixPool, allowance: u64) {
     let ev = pool.set_budget(allowance);
     if ev > 0 {
+        spill_drained(fwd, pool);
         crate::dsv41::tp::mem::pressure_evicted(ev);
         if let Err(e) = fwd.flush_frees() { crate::reprintln!("dsv41: flush_frees after governor eviction failed: {e:#}"); }
     }
@@ -472,8 +574,66 @@ fn keep_mid_checkpoint(fwd: &dyn Forward, pool: &PrefixPool, mid: usize, prompt_
     pool.room_before_tail(mid_bytes, tail_bytes)
 }
 
-/// Leg PFX2 / VIS1: pre-evict and flush queued device frees BEFORE `fwd.snapshot` allocates on the GPU, skipping non-tail states
-/// that would displace a `tail == true` entry and skipping duplicate snapshots already covered by `(tokens, spans)`.
+/// Leg PFX4: at most this many extra evictions per refused live check (each one costs a MemProbe collective).
+const LIVE_EVICT_ROUNDS: usize = 8;
+
+/// Leg SPILL1: write the states the pool evicted since the last drain to NVMe, and delete the files of the disk
+/// entries the quota pushed out. A no-op without the tier (the pool dropped those entries itself).
+fn spill_drained(fwd: &mut dyn Forward, pool: &mut PrefixPool) {
+    if !pool.spill_enabled() { return; }
+    for s in pool.drain_spilled() {
+        let spans: Vec<crate::dsv41::tp::spill_io::SpanKey> = s.spans.iter()
+            .map(|x| crate::dsv41::tp::spill_io::SpanKey { start: x.start as u64, end: x.end as u64, digest: x.digest }).collect();
+        let key = crate::dsv41::tp::spill_io::key_of(&s.tokens, &spans, s.rule, s.pos);
+        match fwd.spill_state(&s.snap, key) {
+            Ok(true) => {
+                let victims = pool.spill_insert(crate::dsv41::serve::spill::SpillEntry {
+                    key, tokens: s.tokens, spans: s.spans, rule: s.rule, pos: s.pos,
+                    min_suffix: s.min_suffix, tail: s.tail, bytes: s.bytes, created: 0, used: 0,
+                });
+                for k in victims { if let Err(e) = fwd.spill_delete(k) { crate::reprintln!("dsv41: spill delete {k:016x} failed: {e:#}"); } }
+            }
+            Ok(false) => { pool.spill_remove(key); }
+            Err(e) => crate::reprintln!("dsv41: spill {key:016x} failed: {e:#}"),
+        }
+    }
+}
+
+/// Leg SPILL1: a full state the pool refused goes straight from the lane's pages to NVMe (spill on refusal).
+/// Returns true when every rank accepted the write.
+fn spill_refused(fwd: &mut dyn Forward, pool: &mut PrefixPool, li: usize, tokens: &[u32],
+                 spans: &[crate::dsv41::vision::preproc::ImageSpanKey], is_tail: bool, is_full: bool, est: u64, reason: &str) -> bool {
+    if !pool.spill_enabled() || !is_full { return false; }
+    let spans_k: Vec<crate::dsv41::tp::spill_io::SpanKey> = spans.iter()
+        .map(|x| crate::dsv41::tp::spill_io::SpanKey { start: x.start as u64, end: x.end as u64, digest: x.digest }).collect();
+    let rule = super::prefix::attn_rule();
+    let key = crate::dsv41::tp::spill_io::key_of(tokens, &spans_k, rule, tokens.len());
+    match fwd.spill_lane(li, key, tokens.len(), is_tail) {
+        Ok(true) => {
+            let victims = pool.spill_insert(crate::dsv41::serve::spill::SpillEntry {
+                key, tokens: tokens.to_vec(), spans: spans.to_vec(), rule, pos: tokens.len(),
+                min_suffix: 0, tail: is_tail, bytes: est, created: 0, used: 0,
+            });
+            for k in victims { if let Err(e) = fwd.spill_delete(k) { crate::reprintln!("dsv41: spill delete {k:016x} failed: {e:#}"); } }
+            let kept = pool.spill().is_some_and(|tier| tier.get(key).is_some());
+            if kept {
+                crate::reprintln!("dsv41 kv spill: refused capture reason={reason} lane={li} pos={} tail={} est={est} spilled to {key:016x} on every rank",
+                                  tokens.len(), u8::from(is_tail));
+            }
+            kept
+        }
+        Ok(false) => { pool.spill_remove(key); false }
+        Err(e) => { crate::reprintln!("dsv41: spill on refusal at {} failed: {e:#}", tokens.len()); false }
+    }
+}
+
+/// Leg PFX2 / VIS1 / PFX4: pre-evict and flush queued device frees BEFORE `fwd.snapshot` allocates on the GPU, skipping
+/// non-tail states that would displace a `tail == true` entry and skipping duplicate snapshots already covered by
+/// `(tokens, spans)`. `protect` = this request's own fallback mids: the live retry never evicts them, and the accounting
+/// pass (`prepare_insert_vl`) takes them only after every other request's non-tail state and before any tail. For a
+/// prompt-end tail (`is_tail`), when the post-eviction live check fails because the frees returned nothing (small states
+/// inside shared 32 MiB pool segments), keep evicting non-tail states -- never a tail -- and re-check, bounded by
+/// `LIVE_EVICT_ROUNDS`; every rank trims before each re-check (leg PFX5). Every other state keeps the single live check.
 fn take_snapshot(
     fwd: &mut dyn Forward,
     pool: &mut PrefixPool,
@@ -482,10 +642,15 @@ fn take_snapshot(
     spans: &[crate::dsv41::vision::preproc::ImageSpanKey],
     is_tail: bool,
     is_full: bool,
+    active: usize,
+    protect: &[u64],
 ) -> anyhow::Result<Option<u64>> {
     let pos = tokens.len();
     let min_pos = if is_tail { super::prefix::TAIL_MIN_POS } else { super::prefix::BLOCK };
-    if pos < min_pos { return Ok(None); }
+    if pos < min_pos {
+        fwd.snapshot_refused("min-pos", 0, 0, 0, is_tail);
+        return Ok(None);
+    }
     let est = fwd.state_bytes_for(pos, is_tail).unwrap_or(0);
     let prioritize_tail = is_tail && spans.is_empty() && fwd.prioritizes_prefix_tail();
     if prioritize_tail && est > pool.budget() {
@@ -493,23 +658,67 @@ fn take_snapshot(
             apply_governed_budget(fwd, pool, a);
         }
     }
-    let live_budget = fwd.prefix_snapshot_budget(pool.bytes(), pos, est);
-    if live_budget.is_some_and(|budget| est == 0 || est > budget) { return Ok(None); }
+    let live_budget = fwd.prefix_snapshot_budget(pool.bytes(), pos, est, active);
+    if live_budget.is_some_and(|budget| est == 0 || est > budget) {
+        let live = live_budget.unwrap_or(0);
+        fwd.snapshot_refused("live-budget", est, live, live, is_tail);
+        spill_refused(fwd, pool, li, tokens, spans, is_tail, is_full, est, "live-budget");
+        return Ok(None);
+    }
     let budget = live_budget.map_or(pool.budget(), |live| live.min(pool.budget()));
     let (ev0, len0) = (pool.evictions, pool.len());
-    if !pool.prepare_insert_vl(tokens, spans, est, is_tail, is_full, prioritize_tail, budget) {
-        if pool.evictions > ev0 || pool.len() < len0 { fwd.flush_frees()?; }
-        return Ok(None);
+    match pool.prepare_insert_vl(tokens, spans, est, is_tail, is_full, prioritize_tail, budget, protect) {
+        super::prefix::Prepare::Ready => {}
+        super::prefix::Prepare::Duplicate => {
+            fwd.snapshot_refused("duplicate", est, budget, budget, is_tail);
+            return Ok(None);
+        }
+        super::prefix::Prepare::Refused => {
+            spill_drained(fwd, pool);
+            if pool.evictions > ev0 || pool.len() < len0 { fwd.flush_frees()?; }
+            fwd.snapshot_refused("prepare-insert", est, budget, budget, is_tail);
+            spill_refused(fwd, pool, li, tokens, spans, is_tail, is_full, est, "prepare-insert");
+            return Ok(None);
+        }
     }
+    spill_drained(fwd, pool);
     if pool.evictions > ev0 || pool.len() < len0 {
         fwd.flush_frees()?;
+        // Leg PFX5: a prompt-end tail's live check reads every rank; a node would otherwise keep these frees reserved for
+        // up to a second and the retry below would evict more than it needs.
+        if is_tail && live_budget.is_some() { fwd.trim_peers()?; }
     }
-    // The projected budget could count evicted bytes still retained by the driver.
-    if live_budget.is_some() && fwd.prefix_snapshot_budget(0, pos, est).unwrap_or(0) < est {
-        return Ok(None);
+    // The projected budget could count evicted bytes still retained by the driver. The live check asks for
+    // real free memory; when a free returns nothing, evict another non-tail state and re-check.
+    if live_budget.is_some() {
+        let mut live = fwd.prefix_snapshot_budget(0, pos, est, active).unwrap_or(0);
+        // Leg PFX4: only a prompt-end tail may keep evicting after the live check fails. Mid checkpoints and
+        // end-of-request states keep the c8d968c single check (their evictions are accounting-only).
+        if live < est && !is_tail {
+            fwd.snapshot_refused("post-eviction", est, budget, live, is_tail);
+            spill_refused(fwd, pool, li, tokens, spans, is_tail, is_full, est, "post-eviction");
+            return Ok(None);
+        }
+        let mut rounds = 0usize;
+        while live < est {
+            // a dead forward, an unreadable or missing sample all read 0 free bytes: stop instead of evicting on a
+            // reading that means nothing (leg PFX5)
+            if fwd.fatal() || !fwd.live_reading_known() || rounds >= LIVE_EVICT_ROUNDS
+                || pool.evict_for_live(est - live, protect).is_none() {
+                fwd.snapshot_refused("post-eviction", est, budget, live, is_tail);
+                spill_refused(fwd, pool, li, tokens, spans, is_tail, is_full, est, "post-eviction");
+                return Ok(None);
+            }
+            spill_drained(fwd, pool);
+            fwd.flush_frees()?;
+            fwd.trim_peers()?;
+            live = fwd.prefix_snapshot_budget(0, pos, est, active).unwrap_or(0);
+            rounds += 1;
+        }
     }
     let snap = fwd.snapshot(li, pos)?;
     let id = pool.insert_id_vl(tokens, spans, snap);
+    spill_drained(fwd, pool);
     if id.is_some() { m::inc(&m::PFX_SNAPS); } else { fwd.flush_frees()?; }
     Ok(id)
 }
@@ -583,28 +792,62 @@ pub(crate) fn plan_for(fwd: &dyn Forward, cfg: &EngineCfg, plen: usize, cached: 
 }
 
 fn admit(fwd: &mut dyn Forward, pool: Option<&mut PrefixPool>, cfg: &EngineCfg, li: usize, mut job: Job) -> Result<Lane, (Job, anyhow::Error)> {
-    fwd.release(li);
+    if !fwd.kv_pool_enabled() { fwd.release(li); }
     let mut cached = 0;
     let mut fed = Vec::new();
     let mut refused: Vec<u64> = Vec::new();
+    let mut refused_keys: Vec<u64> = Vec::new();
     if let Some(pool) = pool {
+        spill_drained(fwd, pool);
         // leg CE2: the forward checks every offered state BEFORE the lane is committed to it; a state it cannot resume this
         // prompt from exactly is skipped (one line, counted), the next usable one or a cold prefill serves the request
-        while let Some((id, pos)) = pool.lookup_skip_vl(&job.prompt, &job.image_spans, &refused) {
-            let snap = pool.snapshot(id).expect("entry exists");
-            if let Err(e) = fwd.can_resume(snap, pos, job.prompt.len()) {
-                let label = snap.min_suffix;
-                pool.refuse(id, pos);
-                refused.push(id);
-                crate::reprintln!("dsv41: prefix state at {pos} (min suffix {}) cannot resume this {}-token prompt ({e:#}); trying the next kept state or a cold prefill (velogb10_dsv41_prefix_resume_refused_total)",
-                                  label, job.prompt.len());
-                continue;
-            }
-            let state_pos = snap.pos;
-            match fwd.restore(li, snap) {
-                Ok(()) => {}
-                Err(e) => return Err((job, e)),
-            }
+        while let Some(hit) = pool.lookup_best(&job.prompt, &job.image_spans, &refused, &refused_keys) {
+            let pos = hit.pos();
+            let (state_pos, _tail) = match hit {
+                super::prefix::Hit::Ram { id, pos } => {
+                    let snap = pool.snapshot(id).expect("entry exists");
+                    if let Err(e) = fwd.can_resume(snap, pos, job.prompt.len()) {
+                        let label = snap.min_suffix;
+                        pool.refuse(id, pos);
+                        refused.push(id);
+                        crate::reprintln!("dsv41: prefix state at {pos} (min suffix {}) cannot resume this {}-token prompt ({e:#}); trying the next kept state or a cold prefill (velogb10_dsv41_prefix_resume_refused_total)",
+                                          label, job.prompt.len());
+                        continue;
+                    }
+                    let state_pos = snap.pos;
+                    match fwd.restore(li, snap) {
+                        Ok(()) => {}
+                        Err(e) => return Err((job, e)),
+                    }
+                    (state_pos, snap.tail)
+                }
+                super::prefix::Hit::Disk { key, pos } => {
+                    // leg SPILL1: the state is on NVMe; its header carries the same labels the pool matched
+                    let meta = pool.spill().and_then(|s| s.get(key)).map(|e| (e.pos, e.tail));
+                    let Some((sp, tl)) = meta else {
+                        pool.refuse_key(key, pos);
+                        refused_keys.push(key);
+                        continue;
+                    };
+                    if let Err(e) = fwd.can_resume_disk(sp, tl, pos, job.prompt.len()) {
+                        pool.refuse_key(key, pos);
+                        refused_keys.push(key);
+                        crate::reprintln!("dsv41: spilled state at {sp} cannot resume this {}-token prompt ({e:#}); trying the next kept state or a cold prefill", job.prompt.len());
+                        continue;
+                    }
+                    match fwd.restore_spilled(li, key, sp) {
+                        Ok(Some(p)) => (p, tl),
+                        Ok(None) => {
+                            pool.refuse_key(key, pos);
+                            pool.spill_remove(key);
+                            refused_keys.push(key);
+                            crate::reprintln!("dsv41: spilled state {key:016x} could not be restored on every rank; cold prefill");
+                            continue;
+                        }
+                        Err(e) => return Err((job, e)),
+                    }
+                }
+            };
             // leg CE3: a tail state resumes up to TAIL_BACK rows before its own end (the same prompt again, or its last tokens changed)
             if pos < state_pos {
                 if let Err(e) = fwd.truncate(li, pos) { return Err((job, e)); }
@@ -673,6 +916,7 @@ fn prefill_batch_lanes(
     lanes: &mut [Option<Lane>],
     batch: &[usize],
 ) -> anyhow::Result<()> {
+    let active = lanes.iter().filter(|l| l.is_some()).count();
     let outs = {
         let items: Vec<PrefillItem<'_>> = batch.iter().map(|&li| {
             let l = lanes[li].as_ref().expect("lane");
@@ -690,10 +934,14 @@ fn prefill_batch_lanes(
         if l.plan.contains(&plen) {
             let is_tail = fwd.has_tail_snaps();
             if let Some(pool) = pool.as_deref_mut() {
-                if let Some(id) = take_snapshot(fwd, pool, li, &l.job.prompt[..plen], &l.job.image_spans, is_tail, true)? {
-                    if !is_tail { l.mid_snaps.push(id); }
+                let mut captured_tail = false;
+                if let Some(id) = take_snapshot(fwd, pool, li, &l.job.prompt[..plen], &l.job.image_spans, is_tail, true, active,
+                                                 if is_tail { &l.mid_snaps[..] } else { &[][..] })? {
+                    if is_tail { captured_tail = true; } else { l.mid_snaps.push(id); }
                 }
-                if is_tail && !l.mid_snaps.is_empty() && pool.bytes().saturating_mul(2) > pool.budget() {
+                // Leg PFX5: as in `prefill_chunk`, a refused tail keeps the lane's mids as its fallback.
+                let keep_fallback = !captured_tail && l.job.image_spans.is_empty() && fwd.prioritizes_prefix_tail();
+                if is_tail && !keep_fallback && !l.mid_snaps.is_empty() && pool.bytes().saturating_mul(2) > pool.budget() {
                     let dropped = pool.prune_unhit_mid(&l.mid_snaps, 2);
                     l.mid_snaps.clear();
                     if dropped > 0 { fwd.flush_frees()?; }
@@ -769,6 +1017,7 @@ fn start_ready_lanes(fwd: &mut dyn Forward, mut pool: Option<&mut PrefixPool>, c
 }
 
 fn prefill_chunk(fwd: &mut dyn Forward, pool: Option<&mut PrefixPool>, cfg: &EngineCfg, lanes: &mut [Option<Lane>], li: usize, defer_start: bool) -> anyhow::Result<Option<Finish>> {
+    let active = lanes.iter().filter(|l| l.is_some()).count();
     let n_decoding = lanes.iter().enumerate()
         .filter(|&(i, l)| i != li && l.as_ref().is_some_and(|l| l.pf_next >= l.job.prompt.len() && !l.need_start))
         .count();
@@ -797,7 +1046,8 @@ fn prefill_chunk(fwd: &mut dyn Forward, pool: Option<&mut PrefixPool>, cfg: &Eng
         if let Some(pool) = pool {
             let mut captured_tail = false;
             if end == plen || !l.job.image_spans.is_empty() || keep_mid_checkpoint(fwd, pool, end, plen) {
-                if let Some(id) = take_snapshot(fwd, pool, li, &l.job.prompt[..end], &l.job.image_spans, is_tail, is_full)? {
+                if let Some(id) = take_snapshot(fwd, pool, li, &l.job.prompt[..end], &l.job.image_spans, is_tail, is_full, active,
+                                                 if is_tail { &l.mid_snaps[..] } else { &[][..] })? {
                     if is_tail { captured_tail = true; } else { l.mid_snaps.push(id); }
                 }
             }
@@ -958,7 +1208,7 @@ fn end(fwd: &mut dyn Forward, pool: Option<&mut PrefixPool>, li: usize, slot: &m
     let Some(l) = slot.as_ref() else { return true };
     if let Some(pool) = pool {
         if l.pos > l.job.prompt.len() && l.pos >= super::prefix::BLOCK && l.prov.is_none() {
-            let _ = take_snapshot(fwd, pool, li, &l.fed, &l.job.image_spans, false, true);
+            let _ = take_snapshot(fwd, pool, li, &l.fed, &l.job.image_spans, false, true, 1, &[]);
         }
     }
     let _ = l.job.tx.send(Out::Done { finish: f, prompt_tokens: l.job.prompt.len(), completion_tokens: l.gen });
@@ -1019,7 +1269,7 @@ fn end_rounds(fwd: &mut dyn Forward, pool: Option<&mut PrefixPool>, li: usize, s
                 if ready {
                     let mut fed = l.job.prompt.clone();
                     fed.extend_from_slice(&l.history[..g - 1]);
-                    let _ = take_snapshot(fwd, pool, li, &fed, &l.job.image_spans, false, true);
+                    let _ = take_snapshot(fwd, pool, li, &fed, &l.job.image_spans, false, true, 1, &[]);
                 }
             }
         }
@@ -1031,3 +1281,7 @@ fn end_rounds(fwd: &mut dyn Forward, pool: Option<&mut PrefixPool>, li: usize, s
 #[cfg(test)]
 #[path = "engine_govern_tests.rs"]
 mod govern_tests;
+
+#[cfg(test)]
+#[path = "engine_kv_pool_tests.rs"]
+mod kv_pool_tests;

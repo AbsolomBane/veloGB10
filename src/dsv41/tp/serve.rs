@@ -76,8 +76,19 @@ pub enum Op {
     StartBatch { count: usize, mask: u32, sup_mask: u32 },
     /// JSON-schema constrained decoding bitset for `lane` (`active` = payload carries allowed u32 words; `nospec` = disable speculation on this lane)
     SchemaMask { lane: usize, active: bool, nospec: bool },
-    /// leg NM1: report this rank's (MemAvailable, floor) to the head over the per-step control channel
-    MemProbe,
+    /// leg NM1: report this rank's (MemAvailable, floor) to the head over the per-step control channel; `trim` (leg PFX5):
+    /// a node first gives freed device memory back to the box at once, instead of at most once a second
+    MemProbe { trim: bool },
+    KvMap { lane: usize, rows: u32 },
+    KvUnmap { lane: usize },
+    /// leg SPILL1: write this rank's `snaps[id]` to NVMe (`dir/<key>.kv`) and free it
+    Spill { id: u32, key: u64 },
+    /// leg SPILL1: write `lane`'s live state at `pos` straight to NVMe (a state the pool refused)
+    SpillLane { lane: usize, key: u64, pos: u32, tail: bool },
+    /// leg SPILL1: stream `dir/<key>.kv` into `lane`'s own buffers
+    RestoreSpill { lane: usize, key: u64, pos: u32 },
+    /// leg SPILL1: unlink `dir/<key>.kv`
+    SpillDel { key: u64 },
 }
 
 /// leg NM1: the head's word in the node-memory probe (the nodes' words carry their own sample).
@@ -151,7 +162,28 @@ impl Op {
             Op::PrefillBatch { count, mask, taps_mask } => (15.0, vec![count as f32, mask as f32, taps_mask as f32]),
             Op::StartBatch { count, mask, sup_mask } => (16.0, vec![count as f32, mask as f32, sup_mask as f32]),
             Op::SchemaMask { lane, active, nospec } => (17.0, vec![lane as f32, active as u8 as f32, nospec as u8 as f32]),
-            Op::MemProbe => (18.0, vec![]),
+            Op::MemProbe { trim } => (18.0, vec![trim as u8 as f32]),
+            Op::KvMap { lane, rows } => { let r = halves(rows); (19.0, vec![lane as f32, r[0], r[1]]) }
+            Op::KvUnmap { lane } => (20.0, vec![lane as f32]),
+            Op::Spill { id, key } => {
+                let i = halves(id);
+                let (k0, k1) = (halves((key & 0xFFFF_FFFF) as u32), halves((key >> 32) as u32));
+                (21.0, vec![i[0], i[1], k0[0], k0[1], k1[0], k1[1]])
+            }
+            Op::SpillLane { lane, key, pos, tail } => {
+                let (k0, k1) = (halves((key & 0xFFFF_FFFF) as u32), halves((key >> 32) as u32));
+                let p = halves(pos);
+                (22.0, vec![lane as f32, k0[0], k0[1], k1[0], k1[1], p[0], p[1], tail as u8 as f32])
+            }
+            Op::RestoreSpill { lane, key, pos } => {
+                let (k0, k1) = (halves((key & 0xFFFF_FFFF) as u32), halves((key >> 32) as u32));
+                let p = halves(pos);
+                (23.0, vec![lane as f32, k0[0], k0[1], k1[0], k1[1], p[0], p[1]])
+            }
+            Op::SpillDel { key } => {
+                let (k0, k1) = (halves((key & 0xFFFF_FFFF) as u32), halves((key >> 32) as u32));
+                (25.0, vec![k0[0], k0[1], k1[0], k1[1]])
+            }
         };
         h[0] = code;
         for (i, v) in a.iter().enumerate() { h[1 + i] = *v; }
@@ -187,7 +219,15 @@ impl Op {
             15 => Op::PrefillBatch { count: u(1), mask: h[2] as u32, taps_mask: h[3] as u32 },
             16 => Op::StartBatch { count: u(1), mask: h[2] as u32, sup_mask: h[3] as u32 },
             17 => Op::SchemaMask { lane: u(1), active: h[2] != 0.0, nospec: h[3] != 0.0 },
-            18 => Op::MemProbe,
+            18 => Op::MemProbe { trim: h[1] != 0.0 },
+            19 => Op::KvMap { lane: u(1), rows: join(h[2], h[3]) },
+            20 => Op::KvUnmap { lane: u(1) },
+            21 => Op::Spill { id: join(h[1], h[2]), key: (join(h[3], h[4]) as u64) | ((join(h[5], h[6]) as u64) << 32) },
+            22 => Op::SpillLane { lane: u(1), key: (join(h[2], h[3]) as u64) | ((join(h[4], h[5]) as u64) << 32),
+                                  pos: join(h[6], h[7]), tail: h.len() >= 9 && h[8] != 0.0 },
+            23 => Op::RestoreSpill { lane: u(1), key: (join(h[2], h[3]) as u64) | ((join(h[4], h[5]) as u64) << 32),
+                                     pos: join(h[6], h[7]) },
+            25 => Op::SpillDel { key: (join(h[1], h[2]) as u64) | ((join(h[3], h[4]) as u64) << 32) },
             c => bail!("unknown op code {c} in the serve header (head and node run different builds?)"),
         })
     }
@@ -197,7 +237,10 @@ impl Op {
                      Op::Release { .. } => "release", Op::Snap { .. } => "snap", Op::Restore { .. } => "restore", Op::Free { .. } => "free",
                      Op::Truncate { .. } => "truncate", Op::Score { .. } => "score", Op::Force { .. } => "force", Op::Cut { .. } => "cut",
                      Op::Park => "park", Op::SetVl { .. } => "set_vl", Op::PrefillBatch { .. } => "prefill_batch", Op::StartBatch { .. } => "start_batch",
-                     Op::SchemaMask { .. } => "schema_mask", Op::MemProbe => "mem_probe" }
+                     Op::SchemaMask { .. } => "schema_mask", Op::MemProbe { .. } => "mem_probe",
+                     Op::KvMap { .. } => "kv_map", Op::KvUnmap { .. } => "kv_unmap",
+                     Op::Spill { .. } => "spill", Op::SpillLane { .. } => "spill_lane", Op::RestoreSpill { .. } => "restore_spill",
+                     Op::SpillDel { .. } => "spill_del" }
     }
 }
 
@@ -212,6 +255,8 @@ pub struct Done {
     pub snap_full: bool,
     /// leg CE3: the state carries the prompt tail (`TpSnap::tail`)
     pub snap_tail: bool,
+    /// Both ranks completed the disk op. A local I/O failure is an agreed cache miss.
+    pub spill_ok: bool,
     /// per-lane model positions after the op
     pub pos: Vec<usize>,
 }
@@ -259,6 +304,8 @@ pub struct TpServe<'a> {
     start_h: crate::dsv41::fwd::dev::Buf,
     start_pre: crate::dsv41::fwd::dev::Buf,
     has_start_row: Vec<bool>,
+    /// leg SPILL1: this rank's NVMe tier (None = `--dsv41-kv-spill-dir` absent: the op stream is 540d75b's)
+    io: Option<super::spill_io::SpillIo>,
 }
 
 /// Leg CE3: can a prefill of a `total`-row prompt resuming at `at` get the DSpark taps it needs? The last call writes the taps
@@ -275,6 +322,13 @@ pub fn score_rows(chunk: usize) -> usize { chunk.clamp(1, 8 * super::fwd::MAX_RO
 
 /// FNV-style fold of tokens for the agree guard.
 fn fold(h: u32, t: u32) -> u32 { h.wrapping_mul(0x0100_0193) ^ t }
+
+// Keep the refusal distinct in Guard's 27-bit digest. Even the largest allowed
+// physical pool has fewer than two million 2 MiB pages.
+fn kv_extent_receipt(free_pages: Option<usize>) -> u32 {
+    const REFUSED: u32 = (1 << 27) - 1;
+    free_pages.and_then(|n| u32::try_from(n).ok()).filter(|&n| n < REFUSED).unwrap_or(REFUSED)
+}
 
 /// Leg PP1: a prefill broadcast = the call's rows then `ahead` look-ahead tokens (the next call's); at least one row is the call's.
 pub fn split_ahead(mut got: Vec<u32>, ahead: usize) -> Result<(Vec<u32>, Vec<u32>)> {
@@ -311,9 +365,25 @@ impl<'a> TpServe<'a> {
         sp.lockstep_cs = true;
         let start_h = m.f.g.buf((n * m.cfg.hc * m.cfg.hidden * 2).max(256)).expect("TpServe start_h buffer");
         let start_pre = m.f.g.buf((n * 24 * 4).max(256)).expect("TpServe start_pre buffer");
+        // leg SPILL1: the NVMe tier, only when the flags ask for it (absent = 540d75b's behaviour, byte for byte)
+        let io = match opt("dsv41-kv-spill-dir") {
+            Some(dir) if world == 2 && !dir.is_empty() => {
+                let gb = opt("dsv41-kv-spill-gb").and_then(|v| v.parse::<u64>().ok()).unwrap_or(super::spill_io::MAX_QUOTA_GB)
+                    .clamp(1, super::spill_io::MAX_QUOTA_GB);
+                let mb = opt("dsv41-kv-spill-bounce-mb").and_then(|v| v.parse::<usize>().ok()).unwrap_or(32).clamp(4, 64);
+                match super::spill_io::SpillIo::new(std::path::PathBuf::from(&dir), gb * 1_000_000_000, mb << 20) {
+                    Ok(x) => {
+                        crate::reprintln!("dsv41 kv spill: rank {rank} tier ON at {dir} (quota {gb} GB, bounce {mb} MiB, O_DIRECT)");
+                        Some(x)
+                    }
+                    Err(e) => { crate::reprintln!("dsv41 kv spill: {e:#}; the tier is OFF on rank {rank}"); None }
+                }
+            }
+            _ => None,
+        };
         TpServe { m, sp, guard: Guard::new(world), snaps: HashMap::new(), last_row: vec![0; n], pf_origin: vec![None; n], mode, chunk: opts.chunk, rank, rounds: 0, graphs,
                   trim_at: None, ledger_at: None, idle: super::idle::Idle::off(), tap_owner: vec![None; n], lane_tail: (0..n).map(|_| None).collect(),
-                  start_h, start_pre, has_start_row: vec![false; n] }
+                  start_h, start_pre, has_start_row: vec![false; n], io }
     }
 
     fn start_row_ptrs(&self, lane: usize) -> (u64, u64) {
@@ -339,7 +409,12 @@ impl<'a> TpServe<'a> {
     fn upkeep(&mut self, trim_gap: Option<std::time::Duration>) {
         let now = std::time::Instant::now();
         if let Some(gap) = trim_gap {
-            if self.trim_at.map_or(true, |t| now.duration_since(t) >= gap) { super::mem::trim(&self.m.f.g.dev); self.trim_at = Some(now); }
+            if self.trim_at.map_or(true, |t| now.duration_since(t) >= gap) {
+                super::mem::trace(&self.m, "trim-before", 0);
+                super::mem::trim(&self.m.f.g.dev);
+                super::mem::trace(&self.m, "trim-after", 0);
+                self.trim_at = Some(now);
+            }
         }
         if self.ledger_at.map_or(true, |t| now.duration_since(t) >= std::time::Duration::from_secs(1)) {
             let sb = self.snap_bytes();
@@ -375,6 +450,18 @@ impl<'a> TpServe<'a> {
 
     fn positions(&self) -> Vec<usize> { self.m.lanes.iter().map(|l| l.pos).collect() }
 
+    fn apply_kv_extent(&mut self, lane: usize, rows: Option<usize>) -> Result<()> {
+        let result = match rows {
+            Some(end) => self.m.kv_pool_map(lane, end),
+            None => self.m.kv_pool_unmap(lane),
+        };
+        // A rank that failed still votes. Neither side starts GPU work after a partial map.
+        let free = if result.is_ok() { self.m.kv_pool_free_pages() } else { None };
+        let agreed = self.guard.agree("serve KV extent", kv_extent_receipt(free));
+        result?;
+        agreed
+    }
+
     /// Run one op on this rank. `toks` is rank 0's payload for the ops that carry tokens (ignored elsewhere).
     pub fn exec(&mut self, op: Op, toks: Option<&[u32]>) -> Result<Done> {
         let mut d = Done::default();
@@ -389,17 +476,43 @@ impl<'a> TpServe<'a> {
         match op {
             Op::Nop => { self.upkeep(Some(std::time::Duration::from_secs(120))); }
             Op::Park => { self.upkeep(Some(std::time::Duration::from_secs(120))); self.idle.mark_parked(); }
-            Op::MemProbe => {
+            Op::MemProbe { trim } => {
                 if self.rank == 0 {
                     self.upkeep(None);
                     let samples = self.guard.mem_probe(0, MEM_PROBE_MAGIC)?;
                     let seq = super::mem::next_probe_seq();
                     for (r, w) in samples { super::mem::set_node_sample(r, w, seq); }
                 } else {
-                    self.upkeep(Some(std::time::Duration::from_secs(1)));
-                    let word = super::mem::pack_node_mem(super::mem::avail().unwrap_or(0), super::mem::floor());
+                    self.upkeep(Some(if trim { std::time::Duration::ZERO } else { std::time::Duration::from_secs(1) }));
+                    let avail = super::mem::avail().unwrap_or(0);
+                    let floor = super::mem::floor();
+                    let word = if self.m.kv_pool_free_pages().is_some() {
+                        super::mem::pack_node_mem_kv(avail, floor)
+                    } else {
+                        super::mem::pack_node_mem(avail, floor)
+                    };
                     let _ = self.guard.mem_probe(self.rank, word)?;
                 }
+            }
+            Op::KvMap { lane, rows } => self.apply_kv_extent(lane, Some(rows as usize))?,
+            Op::KvUnmap { lane } => self.apply_kv_extent(lane, None)?,
+            Op::Spill { id, key } => {
+                let local = self.write_spilled_snap(id, key);
+                d.spill_ok = self.vote_spill(21, key, local)?;
+            }
+            Op::SpillLane { lane, key, pos, tail } => {
+                let local = self.write_spilled_lane(lane, key, pos as usize, tail);
+                d.spill_ok = self.vote_spill(22, key, local)?;
+            }
+            Op::RestoreSpill { lane, key, pos } => {
+                let local = self.read_spilled_lane(lane, key, pos as usize);
+                d.spill_ok = self.vote_spill(23, key, local)?;
+                if d.spill_ok {
+                    crate::reprintln!("dsv41 kv spill: rank {} restored {key:016x} at {pos} into lane {lane}", self.rank);
+                }
+            }
+            Op::SpillDel { key } => {
+                if let Some(io) = self.io.as_ref() { io.delete(key); }
             }
             Op::Shutdown => {}
             Op::SetVl { lane, len } => {
@@ -585,6 +698,7 @@ impl<'a> TpServe<'a> {
                 }
             }
             Op::Snap { lane, id } => {
+                super::mem::trace(&self.m, "snapshot-before", u64::from(id));
                 let mut s = self.m.snapshot(lane)?;
                 if self.tap_owner[lane] == Some(s.pos) && s.kind == StateKind::Full {
                     // leg CE3: taken right after the prompt's last call: keep its tail taps with it
@@ -600,10 +714,15 @@ impl<'a> TpServe<'a> {
                 d.snap_full = s.kind == StateKind::Full;
                 d.snap_tail = s.tail.is_some();
                 self.snaps.insert(id, s);
+                super::mem::trace(&self.m, "snapshot-after", u64::from(id));
                 self.upkeep(None);
             }
             Op::Restore { lane, id } => {
+                super::mem::trace(&self.m, "restore-before", u64::from(id));
                 let s = self.snaps.get(&id).with_context(|| format!("restore: no state {id} on rank {}", self.rank))?;
+                if let Some(mapped) = self.m.kv_pool_mapped_rows(lane) {
+                    ensure!(s.pos <= mapped, "restore: state at {} exceeds mapped KV extent {mapped}", s.pos);
+                }
                 self.m.restore(lane, s)?;
                 self.lane_tail[lane] = match &s.tail {
                     // a copy of its own: the pool may drop the state before the lane's prefill runs
@@ -616,6 +735,7 @@ impl<'a> TpServe<'a> {
                 if let Some(c) = self.sp.copy.as_mut() { c.invalidate_lane(lane); }
                 self.sp.cpv.reset_lane(lane);
                 self.pf_origin[lane] = None;
+                super::mem::trace(&self.m, "restore-after", u64::from(id));
             }
             Op::Cut { lane, top_k, top_p, min_p } => { self.sp.cutcfg[lane] = super::cut::CutCfg { top_k: top_k as usize, top_p, min_p }; }
             Op::Force { lane, drop, tok } => {
@@ -641,7 +761,12 @@ impl<'a> TpServe<'a> {
                 self.guard.agree("serve force", fold(drop as u32, tok))?;
                 d.tok = tok;
             }
-            Op::Free { id } => { self.snaps.remove(&id); self.upkeep(Some(std::time::Duration::from_secs(1))); }
+            Op::Free { id } => {
+                super::mem::trace(&self.m, "prefix-free-before", u64::from(id));
+                self.snaps.remove(&id);
+                super::mem::trace(&self.m, "prefix-free-after", u64::from(id));
+                self.upkeep(Some(std::time::Duration::from_secs(1)));
+            }
             Op::Truncate { lane, pos } => {
                 self.m.rollback(lane, pos as usize)?;
                 if let Some(c) = self.sp.copy.as_mut() { c.invalidate_lane(lane); }
@@ -681,6 +806,92 @@ impl<'a> TpServe<'a> {
         Ok(d)
     }
 
+    /// A recoverable local error still votes. Only a transport/protocol failure aborts TP.
+    fn vote_spill(&self, op: u32, key: u64, local: Result<()>) -> Result<bool> {
+        if let Err(e) = &local {
+            crate::reprintln!("dsv41 kv spill: rank {} op {op} key {key:016x} failed: {e:#}", self.rank);
+        }
+        let receipt = [op, key as u32, (key >> 32) as u32, u32::from(local.is_ok())];
+        let peer = crate::net::exchange_u32s(&receipt, 8).context("dsv41 KV spill vote")?;
+        let ok = spill_receipts_ok(receipt, &peer)?;
+        if !ok {
+            if let Some(io) = self.io.as_ref() { io.delete(key); }
+        }
+        Ok(ok)
+    }
+
+    fn write_spilled_snap(&mut self, id: u32, key: u64) -> Result<()> {
+        let s = self.snaps.remove(&id).with_context(|| format!("no snapshot {id}"))?;
+        let io = self.io.as_mut().context("the NVMe tier is off on this rank")?;
+        let (rings, srcs, addrs) = s.spill_parts();
+        let m = super::spill_io::Meta {
+            hist: s.hist.clone(), vl: s.vl_types.clone(), rings, srcs, spans: Vec::new(),
+        };
+        let mut h = spill_header(&self.m, self.mode, s.pos, s.kind);
+        let tail_len = s.tail.as_ref().map_or(0, |b| b.bytes);
+        let tail = s.tail.as_ref().map(|b| b.ptr());
+        h.tail = u8::from(tail.is_some());
+        super::spill_io::seal_header(&mut h, &m, tail_len);
+        io.write(self.m.f.g.stream, key, &h, &m, &addrs, tail)
+    }
+
+    fn write_spilled_lane(&mut self, lane: usize, key: u64, pos: usize, want_tail: bool) -> Result<()> {
+        let io = self.io.as_mut().context("the NVMe tier is off on this rank")?;
+        let ln = self.m.lanes.get(lane).context("spill: invalid lane")?;
+        ensure!(ln.pos == pos && ln.hist.len() == pos, "spill: lane {lane} does not hold {pos} committed tokens");
+        let (rings, srcs, addrs) = self.m.lane_spill_parts(lane, pos, None)?;
+        let (tail, tail_len) = if want_tail {
+            ensure!(self.tap_owner[lane] == Some(pos) && ln.kind == StateKind::Full, "spill: missing prompt tail taps");
+            let (addr, ld) = self.sp.taps_lane(&self.m, lane);
+            (Some(addr), pos.min(super::spec::TAP_ROWS) * ld * 2)
+        } else {
+            (None, 0)
+        };
+        let m = super::spill_io::Meta {
+            hist: ln.hist.clone(), vl: ln.vl_types[..pos.min(ln.vl_types.len())].to_vec(), rings, srcs, spans: Vec::new(),
+        };
+        let mut h = spill_header(&self.m, self.mode, pos, ln.kind);
+        h.tail = u8::from(tail.is_some());
+        super::spill_io::seal_header(&mut h, &m, tail_len);
+        // Same model stream, and the write completes before any following op can change a ring or frontier.
+        io.write(self.m.f.g.stream, key, &h, &m, &addrs, tail)
+    }
+
+    fn read_spilled_lane(&mut self, lane: usize, key: u64, pos: usize) -> Result<()> {
+        let io = self.io.as_mut().context("the NVMe tier is off on this rank")?;
+        let (file, h, m) = io.open(key)?;
+        let ln = self.m.lanes.get(lane).context("restore spill: invalid lane")?;
+        ensure!(ln.pos == 0 && pos > 0 && pos <= self.m.cfg.max_pos, "restore spill: invalid destination or position");
+        ensure!(h.build_key == super::spill_io::build_key()
+                && h.model_key == super::spill_io::model_key(&self.m.cfg, self.m.world, self.m.lanes.len())
+                && h.rank as usize == self.rank && h.world as usize == self.m.world
+                && h.pos == pos as u64 && m.hist.len() == pos && m.vl.len() <= pos
+                && h.rule == crate::dsv41::serve::prefix::attn_rule() && h.kind <= 1 && h.tail <= 1,
+                "restore spill: build/model/rank/position metadata mismatch");
+        let (rings, _, addrs) = self.m.lane_spill_parts(lane, pos, Some(&m.srcs))?;
+        ensure!(rings == m.rings, "restore spill: ring geometry differs");
+        let want_tail = if h.tail == 1 {
+            let ld = self.m.cfg.dspark_targets.len() * self.m.cfg.hidden;
+            pos.min(super::spec::TAP_ROWS) * ld * 2
+        } else {
+            0
+        };
+        ensure!(h.tail_bytes == want_tail as u64, "restore spill: tail length differs");
+        let tail = if want_tail == 0 { None } else { Some(self.m.f.g.buf(want_tail)?) };
+        io.read(self.m.f.g.stream, key, &file, &h, &m, &addrs, tail.as_ref().map(|b| b.ptr()))?;
+        let srcs = m.srcs.iter().map(|s| (s.layer as usize, s.groups as usize)).collect::<Vec<_>>();
+        let kind = if h.kind == 0 { StateKind::Full } else { StateKind::Encoder };
+        self.m.restore_meta(lane, pos, kind, m.hist, m.vl, &srcs)?;
+        self.lane_tail[lane] = tail.map(|b| (pos, b));
+        self.tap_owner[lane] = None;
+        self.has_start_row[lane] = false;
+        self.sp.host[lane] = DsLane::default();
+        if let Some(c) = self.sp.copy.as_mut() { c.invalidate_lane(lane); }
+        self.sp.cpv.reset_lane(lane);
+        self.pf_origin[lane] = None;
+        Ok(())
+    }
+
     /// The node side: follow the head's ops until `Shutdown`.
     pub fn follow(&mut self, say: &mut dyn FnMut(String)) -> Result<()> {
         crate::net::pin_thread(5);
@@ -712,6 +923,24 @@ impl<'a> TpServe<'a> {
     }
 }
 
+fn spill_receipts_ok(local: [u32; 4], peer: &[u32]) -> Result<bool> {
+    ensure!(peer.len() == local.len() && peer[..3] == local[..3] && peer[3] <= 1,
+            "dsv41 KV spill: mismatched TP receipt, local {local:?}, peer {peer:?}");
+    Ok(local[3] == 1 && peer[3] == 1)
+}
+
+fn spill_header(m: &TpModel<'_>, mode: CedMode, pos: usize, kind: StateKind) -> super::spill_io::Header {
+    super::spill_io::Header {
+        build_key: super::spill_io::build_key(),
+        model_key: super::spill_io::model_key(&m.cfg, m.world, m.lanes.len()),
+        rank: m.rank as u32, world: m.world as u32, pos: pos as u64,
+        kind: u8::from(kind != StateKind::Full), full: u8::from(kind == StateKind::Full),
+        rule: crate::dsv41::serve::prefix::attn_rule(),
+        min_suffix: schedule::snapshot_label(m.cfg, mode, kind) as u64,
+        ..Default::default()
+    }
+}
+
 /// The lane prompts of the boot warm-up.
 const WARM: [&str; 4] = [
     "Explain how a refrigerator moves heat out of its interior, step by step.",
@@ -730,7 +959,16 @@ pub fn boot_rank<'a>(g: &'a Gpu, cs: &'a cudarc::driver::CudaStream, cfg: &'a Ds
     // Parity: ensure WORKER_MASK is populated on every rank BEFORE TpModel::new spawns engram/io workers
     // so `engram::io::pin_worker()` pins to big Cortex-X925 cores instead of inheriting core 5.
     crate::cpu_affinity::ensure_worker_mask(&[5, 18, 19]);
-    let mut m = TpModel::new(g, cs, cfg, comm, src, engram_dir, model_dir, so.chunk.max(super::fwd::HEAD_MAX) + so.tail_merge, so.max_seq, so.cache_mib, so.lanes, say)?;
+    let pooled = comm.world() == 2 && crate::kv_vmm::requested_mode() == Some(crate::kv_vmm::Mode::Lazy);
+    let mut boot_guard = Guard::new(comm.world());
+    let model = TpModel::new_serving(g, cs, cfg, comm, src, engram_dir, model_dir, so.chunk.max(super::fwd::HEAD_MAX) + so.tail_merge, so.max_seq, so.cache_mib, so.lanes, say);
+    let allocated = if pooled {
+        boot_guard.agree("serve KV pool allocation", u32::from(model.is_ok()))
+    } else {
+        Ok(())
+    };
+    let mut m = model?;
+    allocated?;
     m.tail_merge = so.tail_merge;
     if opt("dsv41-tp-graphs").as_deref() != Some("off") {
         m.graphs = Some(super::graph::Graphs::default());
@@ -801,12 +1039,19 @@ kept iff equal to the target's own draw (greedy: argmax; sampled: keyed draw, di
     }
     let mode = schedule::mode_from_flags()?;
     let mut s = TpServe::new(m, sp, so, mode);
+    if pooled { s.guard = boot_guard; }
     s.guard.agree("serve model loaded", 0x5345_0001)?;
     super::mem::phase("model + stages + lanes");
     warm(&mut s, model_dir, say)?;
     // leg MEM1: the loader's and the warm-up's freed memory back to the box, then the ledger of what this rank holds
     super::mem::trim(&g.dev);
     s.trim_at = Some(std::time::Instant::now());
+    if s.m.kv_pool_free_pages().is_some() {
+        let local = super::mem::pool_kv_boot_guard(0);
+        let agreed = s.guard.agree("serve KV pool boot headroom", u32::from(local.is_ok()));
+        local?;
+        agreed?;
+    }
     super::mem::phase("warm-up + trim");
     let (line, detail) = super::mem::ledger(&g.dev, &s.m, s.sp.dev_bytes(), s.snap_bytes(), rank);
     say(line);
@@ -823,6 +1068,10 @@ fn warm(s: &mut TpServe, model_dir: &Path, say: &mut dyn FnMut(String)) -> Resul
     let nl = s.m.lanes.len();
     for l in 0..nl {
         let ids = super::fwprog::encode(&tok, WARM[l % WARM.len()], true)?;
+        if s.m.kv_pool_free_pages().is_some() {
+            let rows = (ids.len() + 9 * crate::dsv41::gpu::dspark::WIDE_RPL).min(s.m.lanes[l].max_seq);
+            s.apply_kv_extent(l, Some(rows))?;
+        }
         s.m.reset_lane_n(l)?;
         let td = if s.sp.drafter_off { None } else { Some(s.sp.taps_lane(&s.m, l)) };
         let r = s.m.prefill(l, &ids, s.chunk, s.mode, td, false)?;
@@ -865,6 +1114,9 @@ fn warm(s: &mut TpServe, model_dir: &Path, say: &mut dyn FnMut(String)) -> Resul
     s.sp.copy = copy_off;
     for l in 0..nl { s.m.reset_lane_n(l)?; s.sp.host[l] = DsLane::default(); s.last_row[l] = 0; s.has_start_row[l] = false; s.tap_owner[l] = None; }
     s.m.settle()?;
+    if s.m.kv_pool_free_pages().is_some() {
+        for lane in 0..nl { s.apply_kv_extent(lane, None)?; }
+    }
     if let Some(w) = clk_probe.and_then(|j| j.join().ok()).flatten().and_then(|csv| gb10_unlocked_clock_warn(&csv)) {
         crate::boot_report::warn(&w);
     }
@@ -913,6 +1165,7 @@ impl TpModel<'_> {
         for &(lane, toks) in items {
             let k = self.lanes[lane].pos;
             let p = toks.len();
+            self.kv_pool_require_rows(lane, p)?;
             ensure!(k < p, "lane {lane} holds {k} positions of {p}");
             ensure!(self.lanes[lane].hist[..] == toks[..k], "lane {lane}: prefix mismatch");
             ensure!(self.lanes[lane].vl_types.is_empty(), "lane {lane}: prefill_batch_ced is text-only");
@@ -1387,15 +1640,19 @@ pub struct TpForward<'a, 'b> {
     /// leg MEM1: the prefix pool's allowance from the box's free memory (created on the lane loop's first ask)
     gov: Option<super::mem::Governor>,
     reserve_snap: bool,
+    /// Leg PFX5: the next memory probe asks the nodes to trim first (`trim_peers`).
+    trim_next_probe: bool,
 }
 
 impl<'a, 'b> TpForward<'a, 'b> {
     pub fn new(s: &'b mut TpServe<'a>, vocab: usize, max_seq: usize) -> Self {
         let n = s.m.lanes.len();
-        let reserve_snap = s.m.world != 2 || n != 1 || opt("dsv41-prefix-reserve-snap").as_deref() != Some("off");
+        let reserve_snap = s.m.world != 2
+            || (n != 1 && s.m.kv_pool_free_pages().is_none())
+            || opt("dsv41-prefix-reserve-snap").as_deref() != Some("off");
         TpForward { s, vocab, max_seq, free_q: Arc::new(Mutex::new(Vec::new())), next_id: 1, dead: false, cfg_min_suffix: crate::dsv41::ced::schedule::MIN_KEEP,
                     pf_total: vec![None; n], pf_first: vec![true; n], pf_full_at: vec![None; n], pf_ahead: vec![Vec::new(); n],
-                    pf_vl: (0..n).map(|_| None).collect(), gov: None, reserve_snap }
+                    pf_vl: (0..n).map(|_| None).collect(), gov: None, reserve_snap, trim_next_probe: false }
     }
 
     /// Encode any uncached images (`img.end > cached`) on Rank 0's GPU and populate `vl_aligner` + `vl_row_ops`.
@@ -1436,17 +1693,23 @@ impl<'a, 'b> TpForward<'a, 'b> {
     /// The pool's allowance at the end of the boot and the line that says it (None = the asked budget fits).
     pub fn pool_line(&mut self, budget: u64) -> Option<String> {
         let snap_max = super::mem::snap_bytes(self.s.m.cfg, self.max_seq);
+        let pooled = self.kv_pool_enabled();
         let g = self.gov.get_or_insert_with(|| super::mem::Governor::new(budget, snap_max, self.reserve_snap));
         g.set_world(self.s.m.world);
+        g.set_kv_pool_guard(pooled);
+        g.set_graphs_on(self.s.m.graphs.is_some());
         let free = super::mem::avail()?;
         if !g.limits_pool() { return None; }
-        let a = super::mem::pool_allowance(0, free, g.floor, g.reserve, budget);
+        let reserve_bytes = g.reserve_bytes();
+        super::mem::publish_reserve(reserve_bytes);
+        let a = super::mem::pool_allowance(0, free, g.floor, reserve_bytes, budget);
         if a >= budget { return None; }
         let gb = |b: u64| b as f64 / 1e9;
-        let reserve = if self.reserve_snap { "one 1.5 GB reserve + one state of the longest context" }
+        let reserve = if pooled { "1.5 GiB reserve plus the head's pending tokenization and multi-lane graph reserves" }
+                      else if self.reserve_snap { "one 1.5 GB reserve + one state of the longest context" }
                       else { "1.5 GiB reserve with live headroom checks before snapshot copies" };
         Some(format!("prefix pool: {:.1} GB of the asked {:.1} GB for now: this box has {:.1} GB free, and the pool keeps {:.1} GB above the {:.1} GB memory-watchdog floor ({reserve}); it grows as memory frees up and gives states back before the floor (velogb10_dsv41_mem_*)",
-                     gb(a), gb(budget), gb(free), gb(g.reserve), gb(g.floor)))
+                     gb(a), gb(budget), gb(free), gb(reserve_bytes), gb(g.floor)))
     }
 
     fn flush_frees(&mut self) -> Result<()> { self.flush_frees_inner(false).map(|_| ()) }
@@ -1460,6 +1723,12 @@ impl<'a, 'b> TpForward<'a, 'b> {
             if tight { self.s.upkeep(Some(std::time::Duration::ZERO)); }
         }
         Ok(n)
+    }
+
+    /// Leg NM1 / PFX5: one memory probe; it carries the trim `trim_peers` asked for.
+    fn mem_probe(&mut self) -> Result<Done> {
+        let trim = std::mem::take(&mut self.trim_next_probe);
+        self.op(Op::MemProbe { trim }, None)
     }
 
     /// Run an op; any error leaves the ranks in different states, so the forward is dead from then on.
@@ -1488,7 +1757,7 @@ impl<'a, 'b> TpForward<'a, 'b> {
     }
 }
 
-use crate::dsv41::serve::forward::{Forward, RowOut, Snapshot, StepRow};
+use crate::dsv41::serve::forward::{Forward, KvPoolAdmission, RowOut, Snapshot, StepRow};
 use crate::dsv41::serve::sampler::Sampling;
 use crate::dsv41::serve::metrics as m;
 
@@ -1535,17 +1804,42 @@ impl Forward for TpForward<'_, '_> {
     fn force(&mut self, lane: usize, drop: usize, tok: u32) -> Result<()> { self.op(Op::Force { lane, drop, tok }, None).map(|_| ()) }
     fn lane_pos(&self, lane: usize) -> Option<usize> { self.s.m.lanes.get(lane).map(|l| l.pos) }
 
+    fn kv_pool_enabled(&self) -> bool { self.s.m.kv_pool_free_pages().is_some() }
+
+    fn kv_pool_admission(&self, lane: usize, rows: usize) -> KvPoolAdmission {
+        let Some((bytes, _, _)) = self.s.m.kv_pool_bytes() else { return KvPoolAdmission::Ready; };
+        let Some(alone) = self.s.m.kv_pool_pages_for_rows(rows) else { return KvPoolAdmission::Impossible; };
+        if alone as u64 > bytes / crate::kv_vmm::PAGE as u64 { return KvPoolAdmission::Impossible; }
+        let free = self.s.m.kv_pool_free_pages().unwrap_or(0);
+        match self.s.m.kv_pool_pages_needed(lane, rows) {
+            Ok(Some(need)) if need <= free => KvPoolAdmission::Ready,
+            Ok(Some(_)) => KvPoolAdmission::Wait,
+            _ => KvPoolAdmission::Impossible,
+        }
+    }
+
+    fn kv_pool_ensure(&mut self, lane: usize, rows: usize) -> Result<bool> {
+        let Some(need) = self.s.m.kv_pool_pages_needed(lane, rows)? else { return Ok(true); };
+        if need == 0 { return Ok(true); }
+        if need > self.s.m.kv_pool_free_pages().unwrap_or(0) { return Ok(false); }
+        self.op(Op::KvMap { lane, rows: rows as u32 }, None)?;
+        Ok(true)
+    }
+
     fn has_prefix_pool_governor(&self) -> bool { true }
 
-    fn prioritizes_prefix_tail(&self) -> bool { self.s.m.world == 2 && self.lanes() == 1 }
+    fn prioritizes_prefix_tail(&self) -> bool {
+        self.s.m.world == 2 && (self.lanes() == 1 || self.kv_pool_enabled())
+    }
 
     fn pool_allowance(&mut self, pool_bytes: u64, budget: u64) -> Option<u64> {
         if self.dead { return None; }
         let prioritize = self.prioritizes_prefix_tail();
+        let pooled = self.kv_pool_enabled();
         // leg NM1: refresh every node's memory sample at the governor's 250 ms cadence before deciding.
         // While the nodes are parked there is no collective: keep them parked and fall back to the last sample.
         if !self.s.idle.parked() && self.gov.as_ref().map_or(true, |g| g.sample_due()) {
-            if let Err(e) = self.op(Op::MemProbe, None) {
+            if let Err(e) = self.mem_probe() {
                 crate::reprintln!("dsv41 prefix governor: the node memory probe failed: {e:#}");
                 return None;
             }
@@ -1554,6 +1848,8 @@ impl Forward for TpForward<'_, '_> {
             super::mem::Governor::new(budget, super::mem::snap_bytes(self.s.m.cfg, self.max_seq), self.reserve_snap)
         });
         g.set_world(self.s.m.world);
+        g.set_kv_pool_guard(pooled);
+        g.set_graphs_on(self.s.m.graphs.is_some());
         g.max = budget;
         let s = &mut self.s;
         // A failed initial MemAvailable read must not open the full pool while the watchdog is enabled.
@@ -1563,18 +1859,24 @@ impl Forward for TpForward<'_, '_> {
 
     fn refresh_prefix_tail_allowance(&mut self, pool_bytes: u64, tail_bytes: u64) -> Option<u64> {
         if self.dead || !self.prioritizes_prefix_tail() { return None; }
+        if self.kv_pool_enabled() { self.mem_probe().ok()?; }
         let g = self.gov.as_mut()?;
         if tail_bytes > g.max { return None; }
         let s = &mut self.s;
         g.poll(pool_bytes, Some(tail_bytes), Some(|| s.upkeep(Some(std::time::Duration::ZERO))))
     }
 
-    fn prefix_snapshot_budget(&mut self, pool_bytes: u64, pos: usize, bytes: u64) -> Option<u64> {
-        if self.reserve_snap { return None; }
+    fn prefix_snapshot_budget(&mut self, pool_bytes: u64, pos: usize, bytes: u64, lanes: usize) -> Option<u64> {
+        let pooled = self.kv_pool_enabled();
+        if self.reserve_snap && !pooled { return None; }
         if self.dead { return Some(0); }
+        // Both the pre-eviction estimate and the final check need a fresh node sample.
+        if pooled && self.mem_probe().is_err() { return Some(0); }
         let Some(g) = self.gov.as_mut() else { return Some(0); };
+        g.set_graphs_on(self.s.m.graphs.is_some());
         let s = &mut self.s;
-        g.snapshot_budget(pool_bytes, pos, bytes, super::mem::avail, || s.upkeep(Some(std::time::Duration::ZERO)))
+        g.snapshot_budget(pool_bytes, pos, bytes, lanes, super::mem::snap_cost_milli(), super::mem::avail,
+                          || s.upkeep(Some(std::time::Duration::ZERO)))
     }
 
     fn state_bytes(&self, pos: usize) -> Option<u64> { Some(super::mem::snap_bytes(self.s.m.cfg, pos)) }
@@ -1584,6 +1886,21 @@ impl Forward for TpForward<'_, '_> {
         Some(super::mem::snap_bytes(self.s.m.cfg, pos) + tail)
     }
     fn flush_frees(&mut self) -> Result<()> { self.flush_frees_inner(true).map(|_| ()) }
+
+    fn trim_peers(&mut self) -> Result<()> {
+        // Leg PFX5: the head trims in `flush_frees_inner`; a node trims on `Op::Free` at most once a second, so a pooled
+        // live check right after evictions could read a node that still holds the freed segments. The next memory probe
+        // (the live check's own) carries the trim: one probe per re-check, as before.
+        if !self.dead && self.s.m.world >= 2 && self.kv_pool_enabled() { self.trim_next_probe = true; }
+        Ok(())
+    }
+
+    fn live_reading_known(&self) -> bool { !self.dead && self.gov.as_ref().map_or(true, |g| !g.reading_unknown()) }
+
+    fn snapshot_refused(&mut self, reason: &'static str, est: u64, budget: u64, live: u64, is_tail: bool) {
+        m::snapshot_refused(reason);
+        super::mem::trace_refused(&self.s.m, reason, est, budget, live, is_tail);
+    }
 
     fn prefill(&mut self, lane: usize, from: usize, tokens: &[u32]) -> Result<RowOut> {
         self.flush_frees()?;
@@ -1781,6 +2098,39 @@ impl Forward for TpForward<'_, '_> {
         Ok(())
     }
 
+    // ---- leg SPILL1: the NVMe tier ----
+    fn spill_quota(&self) -> Option<u64> { self.s.io.as_ref().map(super::spill_io::SpillIo::quota) }
+
+    fn spill_state(&mut self, snap: &Snapshot, key: u64) -> Result<bool> {
+        let h = snap.data.downcast_ref::<SnapHandle>().context("spill_state: a foreign snapshot")?;
+        Ok(self.op(Op::Spill { id: h.id, key }, None)?.spill_ok)
+    }
+
+    fn spill_lane(&mut self, lane: usize, key: u64, pos: usize, want_tail: bool) -> Result<bool> {
+        Ok(self.op(Op::SpillLane { lane, key, pos: pos as u32, tail: want_tail }, None)?.spill_ok)
+    }
+
+    fn restore_spilled(&mut self, lane: usize, key: u64, pos: usize) -> Result<Option<usize>> {
+        let d = self.op(Op::RestoreSpill { lane, key, pos: pos as u32 }, None)?;
+        if d.spill_ok {
+            crate::reprintln!("dsv41 kv spill: restored {key:016x} at {pos} into lane {lane} on every rank");
+            Ok(Some(pos))
+        } else {
+            // A peer may have copied some or all of the state. Reset every rank, keeping the
+            // request's KV mapping so another restore or a cold prefill can use it.
+            self.op(Op::Release { lane }, None)?;
+            Ok(None)
+        }
+    }
+
+    fn can_resume_disk(&self, state_pos: usize, tail: bool, at: usize, prompt_len: usize) -> Result<()> {
+        ensure!(tail_resume_ok(prompt_len, at, if tail { Some(state_pos) } else { None }),
+                "the spilled state at {state_pos} carries no taps for a resume at {at} of a {prompt_len}-token prompt");
+        Ok(())
+    }
+
+    fn spill_delete(&mut self, key: u64) -> Result<()> { self.op(Op::SpillDel { key }, None).map(|_| ()) }
+
     fn truncate(&mut self, lane: usize, to: usize) -> Result<()> {
         let pos = self.s.m.lanes.get(lane).map_or(0, |l| l.pos);
         ensure!(to <= pos && pos - to <= self.s.m.cfg.backtrack(),
@@ -1792,7 +2142,9 @@ impl Forward for TpForward<'_, '_> {
         self.pf_vl[lane] = None;
         if self.dead { return; }
         let _ = self.flush_frees();
-        let _ = self.op(Op::Release { lane }, None);
+        if self.op(Op::Release { lane }, None).is_ok() && self.s.m.kv_pool_mapped_rows(lane).is_some_and(|rows| rows > 0) {
+            let _ = self.op(Op::KvUnmap { lane }, None);
+        }
     }
 
     fn set_schema_mask(&mut self, lane: usize, bits: Option<&[u32]>, nospec: bool) -> Result<()> {
@@ -1866,8 +2218,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn kv_extent_refusal_and_different_page_counts_disagree_on_wire() {
+        let word = |pages| crate::net::agree_word(0, kv_extent_receipt(pages));
+        assert_eq!(word(Some(477)), word(Some(477)));
+        assert_ne!(word(Some(477)), word(Some(476)));
+        assert_ne!(word(None), word(Some(0)));
+        assert_ne!(word(None), word(Some(1_953_125)));
+    }
+
+    #[test]
+    fn spill_receipts_require_both_ranks_and_the_same_operation_and_key() {
+        let ok = [23, 0x1234, 0xfedc, 1];
+        let miss = [23, 0x1234, 0xfedc, 0];
+        assert!(spill_receipts_ok(ok, &ok).unwrap());
+        assert!(!spill_receipts_ok(ok, &miss).unwrap());
+        assert!(!spill_receipts_ok(miss, &ok).unwrap());
+        assert!(!spill_receipts_ok(miss, &miss).unwrap());
+        assert!(spill_receipts_ok(ok, &[22, 0x1234, 0xfedc, 1]).is_err());
+        assert!(spill_receipts_ok(ok, &[23, 0x1234, 0xfedd, 1]).is_err());
+    }
+
+    #[test]
     fn op_headers_round_trip_exactly() {
-        let ops = [Op::Nop, Op::Shutdown, Op::Prefill { lane: 3, taps: true, total: 262_143, first: true, full_at: 261_888, ahead: 2_176 }, Op::Prefill { lane: 0, taps: false, total: 9, first: false, full_at: 0, ahead: 0 },
+        let ops = [Op::Nop, Op::Shutdown,
+                   Op::RestoreSpill { lane: 3, pos: 304_356, key: 0xfedc_ba98_7654_3210 },
+                   Op::KvMap { lane: 3, rows: 1_048_576 }, Op::KvUnmap { lane: 3 },
+                   Op::Prefill { lane: 3, taps: true, total: 262_143, first: true, full_at: 261_888, ahead: 2_176 }, Op::Prefill { lane: 0, taps: false, total: 9, first: false, full_at: 0, ahead: 0 },
                    Op::Force { lane: 2, drop: 5, tok: 128_821 }, Op::Cut { lane: 1, top_k: 40, top_p: 0.9, min_p: 0.05 }, Op::Cut { lane: 3, top_k: 0, top_p: 1.0, min_p: 0.0 },
                    Op::Start { lane: 2, temp: 0.7, seed: 0xDEAD_BEEF_0123_4567, pen: [0.5, -0.25, 1.1], suppress_eos: true },
                    Op::Start { lane: 0, temp: 0.0, seed: u64::MAX, pen: [0.0, 0.0, 1.0], suppress_eos: false },
@@ -1878,13 +2254,18 @@ mod tests {
                    Op::Release { lane: 1 }, Op::Snap { lane: 1, id: 0xFFFF_FFFE }, Op::Restore { lane: 3, id: 70_000 },
                    Op::Free { id: 123_456_789 }, Op::Truncate { lane: 2, pos: 262_143 }, Op::Score { lane: 1 }, Op::Park,
                    Op::SetVl { lane: 2, len: 262_143 }, Op::SchemaMask { lane: 1, active: true, nospec: true },
-                   Op::SchemaMask { lane: 0, active: false, nospec: false }];
+                   Op::SchemaMask { lane: 0, active: false, nospec: false },
+                   Op::MemProbe { trim: false }, Op::MemProbe { trim: true }];
         for op in ops {
             let h = op.encode();
             assert!(h.iter().all(|v| *v >= 0.0 && *v < 16_777_216.0 && v.fract() == 0.0), "{op:?}: every word is an exact float");
             assert_eq!(Op::decode(&h).unwrap(), op);
         }
         assert!(Op::decode(&[99.0; 16]).is_err());
+        // leg PFX5: a probe header with an empty payload (every probe before the flag) is a plain probe
+        let mut h = [0f32; 16];
+        h[0] = 18.0;
+        assert_eq!(Op::decode(&h).unwrap(), Op::MemProbe { trim: false });
     }
 
     #[test]

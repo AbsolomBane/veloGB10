@@ -53,6 +53,15 @@ pub fn set(c: &AtomicU64, n: u64) { c.store(n, Relaxed); }
 pub fn dec(c: &AtomicU64) { let _ = c.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(1))); }
 pub fn get(c: &AtomicU64) -> u64 { c.load(Relaxed) }
 
+/// Leg PFX4: snapshots the engine did not take, by reason (min-pos, live-budget, prepare-insert, duplicate,
+/// post-eviction). A refused prompt-end tail while another lane's non-tail state could have been evicted is a
+/// label defect; the operator reads this series.
+static SNAP_REFUSED: std::sync::Mutex<Vec<(&'static str, u64)>> = std::sync::Mutex::new(Vec::new());
+pub fn snapshot_refused(reason: &'static str) {
+    let mut v = SNAP_REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    match v.iter_mut().find(|x| x.0 == reason) { Some(x) => x.1 += 1, None => v.push((reason, 1)) }
+}
+
 /// Per-label reject counters of the DSML catalogue checks (`Reject::label`).
 static TOOL_REJECT_LABELS: std::sync::Mutex<Vec<(&'static str, u64)>> = std::sync::Mutex::new(Vec::new());
 pub fn tool_reject(label: &'static str) {
@@ -108,6 +117,10 @@ pub fn render() -> String {
     row(&mut o, "velogb10_dsv41_prefix_pool_tail_bytes", "Bytes the pool holds in prompt-end tail states.", "gauge", get(&PFX_TAIL_BYTES));
     row(&mut o, "velogb10_dsv41_prefix_pool_budget_bytes", "The pool budget (--prefix-pool-gb).", "gauge", get(&PFX_BUDGET));
     row(&mut o, "velogb10_dsv41_prefix_pool_entries", "Prefix states held.", "gauge", get(&PFX_ENTRIES));
+    let _ = writeln!(o, "# HELP velogb10_dsv41_prefix_snapshot_refused_total Snapshots the engine did not take, by reason (min-pos, live-budget, prepare-insert, post-eviction; duplicate is a skip: an equal-or-stronger state already covers it).\n# TYPE velogb10_dsv41_prefix_snapshot_refused_total counter");
+    for (l, n) in SNAP_REFUSED.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        let _ = writeln!(o, "velogb10_dsv41_prefix_snapshot_refused_total{{reason=\"{l}\"}} {n}");
+    }
     row(&mut o, "velogb10_dsv41_sink_reject", "1 when --dsv41-sink-reject (opt-in sink detection + draft-zero rejection) is on.", "gauge", get(&SINK_ON));
     let _ = writeln!(o, "# HELP velogb10_dsv41_sink_flagged_rows_total Rows whose sink magnitude was at or over the threshold.\n# TYPE velogb10_dsv41_sink_flagged_rows_total counter");
     let _ = writeln!(o, "velogb10_dsv41_sink_flagged_rows_total{{row=\"draft_zero\"}} {}\nvelogb10_dsv41_sink_flagged_rows_total{{row=\"prompt\"}} {}",

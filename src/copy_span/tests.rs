@@ -1073,3 +1073,20 @@
         c.commit_follow(&[]);
         assert_eq!(before, *c.counters());
     }
+
+#[test]
+fn copy_span_index_is_bounded_to_the_recent_window() {
+    let n = 100_000usize;
+    let mut g = Lcg(0x1234_5678_9abc_def0);
+    let prompt: Vec<u32> = (0..n).map(|_| (g.next() % 5000) as u32).collect();
+    let cfg = CopySpanCfg { min_n: 12, max_n: 32, diag_n: 4, yield_w: 0, start_w: usize::MAX, yield_ratio: 0 };
+    let s = CopySpan::new(&prompt, cfg);
+    assert_eq!(s.ctx_len(), n, "the full context stays available as the copy source");
+    assert_eq!(s.index.len(), 21);
+    for m in &s.index {
+        assert!(m.len() <= COPY_INDEX_WINDOW, "a map holds {} keys", m.len());
+        assert!(m.capacity() <= 2 * COPY_INDEX_WINDOW, "a map reserved {} slots", m.capacity());
+    }
+    assert!(s.diag.len() <= COPY_INDEX_WINDOW);
+    assert_eq!(copy_index_bytes_per_lane(), 22 * 131_072 * 17);
+}

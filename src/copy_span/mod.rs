@@ -97,6 +97,19 @@ impl Hasher for KeyHasher {
 
 type KeyMap = HashMap<u64, u32, BuildHasherDefault<KeyHasher>>;
 
+/// The recent-token window the n-gram index covers. The maps are sized to this window, not to the prompt: at 64K
+/// tokens the 22 maps of the serving configuration (min_n 12..max_n 32 + diag) cost ~49 MB per lane, against ~784 MB
+/// for a full 970K-token prompt. Matches older than the window are not proposed (speculation only; the emitted tokens
+/// are the model's own choices, so greedy output is unchanged).
+pub const COPY_INDEX_WINDOW: usize = 65536;
+/// The maps of the serving configuration: 21 n-gram lengths (12..=32) plus the diag map.
+pub const COPY_INDEX_MAPS: u64 = 22;
+/// The hashbrown footprint of the bounded index, per lane: next_pow2(ceil(W*8/7)) buckets x 17 B x maps.
+pub fn copy_index_bytes_per_lane() -> u64 {
+    let buckets = (COPY_INDEX_WINDOW * 8 / 7).next_power_of_two() as u64;
+    buckets * 17 * COPY_INDEX_MAPS
+}
+
 const HK: u64 = 0x9E37_79B9_7F4A_7C15;
 const HSEED: u64 = 0x243F_6A88_85A3_08D3;
 
@@ -474,14 +487,22 @@ impl CopySpan {
     }
 
     fn load_prompt(&mut self, prompt: &[u32]) {
+        // Index only the recent window; the full prompt stays in `ctx` as the copy source. The rolling hash is warmed
+        // with the max_n tokens before the window start (they are in `ctx`), so the first indexed n-grams hash the same
+        // bytes as a full-prompt load, and every stored position stays absolute in `ctx`.
+        let start = prompt.len().saturating_sub(COPY_INDEX_WINDOW);
         self.ctx.reserve(prompt.len());
+        self.ctx.extend_from_slice(prompt);
+        let window = prompt.len() - start;
         for m in &mut self.index {
-            m.reserve(prompt.len());
+            m.reserve(window);
         }
         if self.cfg.has_diag() {
-            self.diag.reserve(prompt.len());
+            self.diag.reserve(window);
         }
-        self.push_tokens(prompt);
+        for p in (start + 1)..prompt.len() {
+            self.index_completions(p);
+        }
     }
 
     pub fn cfg(&self) -> CopySpanCfg {

@@ -12,10 +12,18 @@ use std::sync::Arc;
 
 pub struct Gpu { pub dev: Arc<CudaDevice>, pub stream: u64 }
 
-/// A device buffer of raw bytes.
-pub struct Buf { pub mem: CudaSlice<u8>, pub bytes: usize }
+/// An owned device allocation, or a view of a virtual range owned by the TP KV pool.
+pub struct Buf {
+    _mem: Option<CudaSlice<u8>>,
+    address: u64,
+    pub bytes: usize,
+}
 impl Buf {
-    pub fn ptr(&self) -> u64 { *self.mem.device_ptr() }
+    pub(crate) fn pool_view(address: u64, bytes: usize) -> Self {
+        Self { _mem: None, address, bytes }
+    }
+
+    pub fn ptr(&self) -> u64 { self.address }
     pub fn p(&self) -> DevPtr { DevPtr(self.ptr()) }
 }
 
@@ -48,7 +56,7 @@ impl Gpu {
     pub fn buf(&self, bytes: usize) -> Result<Buf> {
         let n = bytes.max(256);
         let mem = unsafe { self.dev.alloc::<u8>(n) }.context("device alloc")?;
-        let b = Buf { mem, bytes: n };
+        let b = Buf { address: *mem.device_ptr(), _mem: Some(mem), bytes: n };
         self.memset(b.ptr(), n, 0)?;
         Ok(b)
     }

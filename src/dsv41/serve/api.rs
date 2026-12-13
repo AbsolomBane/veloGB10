@@ -46,6 +46,9 @@ pub struct ServeSettings {
     pub image_token_id: u32,
     pub vision_on: bool,
     pub max_images: usize,
+    /// TP2 with a prefix pool: reserve a large prompt's tokenization transient with the head governor before
+    /// encoding, so the HTTP side pre-evicts instead of dipping below the line. False on TP1/other families.
+    pub tok_reserve: bool,
 }
 
 /// A request ready for the engine and the output side.
@@ -394,7 +397,7 @@ pub fn prepare(body: &str, st: &ServeSettings, tok: &QwenTokenizer) -> Result<Pr
     let mut opts = EncodeOptions::new(resolved.mode);
     opts.reasoning_effort = resolved.effort.clone();
     let enc = encode_messages(&messages, &opts).map_err(|e| ApiError::bad(e.to_string()))?;
-    let raw_ids = tok.encode(&enc.prompt, false).map_err(|e| ApiError::bad(format!("tokenizer: {e:#}")))?;
+    let raw_ids = encode_text(tok, &enc.prompt, false, st.tok_reserve)?;
     let (prompt_ids, vl_types, vl_images, image_spans) = if enc.images.is_empty() {
         (raw_ids, Vec::new(), Vec::new(), Vec::new())
     } else {
@@ -491,10 +494,10 @@ pub fn prepare_completion(body: &str, st: &ServeSettings, tok: &QwenTokenizer) -
     if !matches!(req, Json::Object(_)) { return Err(ApiError::bad("the request body must be a JSON object")); }
     let g = |k: &str| jx::get(&req, k);
     let (prompt_ids, text) = match g("prompt") {
-        Some(Json::Str(s)) => (tokenize_text(tok, s)?, Some(s.clone())),
+        Some(Json::Str(s)) => (tokenize_text(tok, s, st.tok_reserve)?, Some(s.clone())),
         Some(Json::Array(a)) if a.len() == 1 && matches!(a[0], Json::Str(_)) => {
             let s = a[0].as_str().unwrap_or_default().to_string();
-            (tokenize_text(tok, &s)?, Some(s))
+            (tokenize_text(tok, &s, st.tok_reserve)?, Some(s))
         }
         Some(Json::Array(a)) if !a.is_empty() && a.iter().all(|x| matches!(x, Json::Num(_))) => {
             let vocab = tok.vocab_size() as u64;
@@ -538,8 +541,16 @@ pub fn prepare_completion(body: &str, st: &ServeSettings, tok: &QwenTokenizer) -
 }
 
 /// Raw text to ids as the shared server's `/v1/tokenize` does by default: the tokenizer's own special-token handling.
-pub fn tokenize_text(tok: &QwenTokenizer, s: &str) -> Result<Vec<u32>, ApiError> {
-    tok.encode(s, true).map_err(|e| ApiError::bad(format!("tokenizer: {e:#}")))
+pub fn tokenize_text(tok: &QwenTokenizer, s: &str, reserve: bool) -> Result<Vec<u32>, ApiError> {
+    encode_text(tok, s, true, reserve)
+}
+
+/// Tokenize one text, optionally reserving its estimated host transient with the head governor first. The
+/// reservation is only taken for prompts of >= 64K estimated tokens (`TOK_RESERVE_MIN_TOKENS`); a reserved request waits
+/// only while the box lacks the room.
+pub(crate) fn encode_text(tok: &QwenTokenizer, text: &str, add_special: bool, reserve: bool) -> Result<Vec<u32>, ApiError> {
+    let _guard = if reserve { crate::dsv41::tp::mem::reserve_tokenization(text.len()) } else { None };
+    tok.encode(text, add_special).map_err(|e| ApiError::bad(format!("tokenizer: {e:#}")))
 }
 
 pub type SharedTok = Arc<QwenTokenizer>;

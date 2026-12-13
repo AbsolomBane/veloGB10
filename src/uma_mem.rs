@@ -109,8 +109,6 @@ pub fn trim(dev: &cudarc::driver::CudaDevice) {
         if sys::cuDeviceGetDefaultMemPool(&mut pool, *dev.cu_device()) == sys::CUresult::CUDA_SUCCESS {
             sys::cuMemPoolTrimTo(pool, 0);
         }
-        #[cfg(target_os = "linux")]
-        libc::malloc_trim(0);
     }
-    TRIMS.fetch_add(1, Relaxed);
+    trim_host();
 }
