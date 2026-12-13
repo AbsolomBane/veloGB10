@@ -207,8 +207,8 @@ pub trait Forward {
     fn can_resume_disk(&self, _state_pos: usize, _tail: bool, _at: usize, _prompt_len: usize) -> Result<()> { Ok(()) }
     /// Delete a spilled state's files on every rank.
     fn spill_delete(&mut self, _key: u64) -> Result<()> { Ok(()) }
-    /// Whether the NVMe tier is on (the engine only drains/spills when it is).
-    fn spill_enabled(&self) -> bool { false }
+    /// The configured per-rank NVMe quota, when this forward has an active spill tier.
+    fn spill_quota(&self) -> Option<u64> { None }
     /// A forward that failed in a way that leaves it unusable says so: the lane loop stops.
     fn fatal(&self) -> bool { false }
     /// The lane loop is ending.

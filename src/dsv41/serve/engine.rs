@@ -188,6 +188,16 @@ pub fn spawn(mut fwd: Box<dyn Forward + Send>, cfg: EngineCfg) -> EngineHandle {
 fn suppress_eos_now(job: &Job, gen: usize) -> bool { job.ignore_eos || gen < job.min_tokens }
 fn terminal(cfg: &EngineCfg, job: &Job, gen: usize, t: u32) -> bool { !suppress_eos_now(job, gen) && cfg.stop_ids.contains(&t) }
 
+fn new_prefix_pool(fwd: &dyn Forward, prefix: Option<(u64, usize)>) -> Option<PrefixPool> {
+    prefix.map(|(bytes, keep)| {
+        let mut pool = PrefixPool::new(bytes, keep);
+        if let Some(quota) = fwd.spill_quota() {
+            pool.enable_spill(quota);
+        }
+        pool
+    })
+}
+
 fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: Arc<AtomicUsize>, preparing: Arc<AtomicUsize>) {
     // Pin GPU engine loop to Cluster 0 Cortex-X925 (core 5): fast launch latency, off hot Cluster 1 & RDMA proxy cores.
     crate::net::pin_thread(5);
@@ -199,7 +209,7 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
     let n_lanes = cfg.lanes.min(fwd.lanes()).max(1);
     let mut lanes: Vec<Option<Lane>> = (0..n_lanes).map(|_| None).collect();
     let mut queue: VecDeque<(Job, std::time::Instant)> = VecDeque::new();
-    let mut pool = cfg.prefix.map(|(b, k)| PrefixPool::new(b, k));
+    let mut pool = new_prefix_pool(fwd, cfg.prefix);
     let mut pfx_pub = PoolPublished::default();
     let pool_budget = cfg.prefix.map_or(0, |p| p.0);
     fwd.want_sink(cfg.sink.enabled);
@@ -570,7 +580,7 @@ const LIVE_EVICT_ROUNDS: usize = 8;
 /// Leg SPILL1: write the states the pool evicted since the last drain to NVMe, and delete the files of the disk
 /// entries the quota pushed out. A no-op without the tier (the pool dropped those entries itself).
 fn spill_drained(fwd: &mut dyn Forward, pool: &mut PrefixPool) {
-    if !fwd.spill_enabled() { return; }
+    if !pool.spill_enabled() { return; }
     for s in pool.drain_spilled() {
         let spans: Vec<crate::dsv41::tp::spill_io::SpanKey> = s.spans.iter()
             .map(|x| crate::dsv41::tp::spill_io::SpanKey { start: x.start as u64, end: x.end as u64, digest: x.digest }).collect();
@@ -593,7 +603,7 @@ fn spill_drained(fwd: &mut dyn Forward, pool: &mut PrefixPool) {
 /// Returns true when every rank accepted the write.
 fn spill_refused(fwd: &mut dyn Forward, pool: &mut PrefixPool, li: usize, tokens: &[u32],
                  spans: &[crate::dsv41::vision::preproc::ImageSpanKey], is_tail: bool, is_full: bool, est: u64, reason: &str) -> bool {
-    if !fwd.spill_enabled() || !is_full { return false; }
+    if !pool.spill_enabled() || !is_full { return false; }
     let spans_k: Vec<crate::dsv41::tp::spill_io::SpanKey> = spans.iter()
         .map(|x| crate::dsv41::tp::spill_io::SpanKey { start: x.start as u64, end: x.end as u64, digest: x.digest }).collect();
     let rule = super::prefix::attn_rule();

@@ -502,11 +502,12 @@ pub fn model_key(cfg: &crate::dsv41::config::Dsv41Config, world: usize, lanes: u
 // rank cannot mutate or recycle lane buffers until the transfer has completed.
 pub(super) struct SpillIo {
     dir: PathBuf,
+    quota: u64,
     bounce: Bounce,
 }
 
 impl SpillIo {
-    pub fn new(dir: PathBuf, bounce: usize) -> Result<Self> {
+    pub fn new(dir: PathBuf, quota: u64, bounce: usize) -> Result<Self> {
         std::fs::create_dir_all(&dir).with_context(|| format!("KV spill: create {}", dir.display()))?;
         // The index starts empty. Remove the files that would otherwise escape its quota.
         for entry in std::fs::read_dir(&dir)? {
@@ -515,8 +516,10 @@ impl SpillIo {
                 std::fs::remove_file(&path).with_context(|| format!("KV spill: sweep {}", path.display()))?;
             }
         }
-        Ok(Self { dir, bounce: Bounce::pinned(bounce.clamp(BLOCK, MAX_BOUNCE))? })
+        Ok(Self { dir, quota, bounce: Bounce::pinned(bounce.clamp(BLOCK, MAX_BOUNCE))? })
     }
+
+    pub fn quota(&self) -> u64 { self.quota }
 
     fn path(&self, key: u64) -> PathBuf { self.dir.join(file_name(key)) }
 

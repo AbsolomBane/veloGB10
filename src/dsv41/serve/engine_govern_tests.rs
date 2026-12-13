@@ -41,12 +41,17 @@ struct ForwardStub {
     captured: Vec<usize>,
     memory: Option<TestMemory>,
     refused: Vec<(&'static str, u64, u64, u64, bool)>,
+    spill_quota: Option<u64>,
+    disk_writes: Vec<(u64, usize)>,
+    disk_restores: Vec<(u64, usize)>,
+    disk_deletes: Vec<u64>,
 }
 
 impl ForwardStub {
     fn new(managed: bool, samples: Vec<Option<u64>>) -> Self {
         Self { managed, samples: samples.into(), restores: Vec::new(), truncates: Vec::new(), flushes: 0,
-               layout: None, tail_allowance: None, captured: Vec::new(), memory: None, refused: Vec::new() }
+               layout: None, tail_allowance: None, captured: Vec::new(), memory: None, refused: Vec::new(),
+               spill_quota: None, disk_writes: Vec::new(), disk_restores: Vec::new(), disk_deletes: Vec::new() }
     }
 
     fn long_tp() -> Self {
@@ -131,6 +136,20 @@ impl Forward for ForwardStub {
         self.flushes += 1;
         Ok(())
     }
+    fn spill_quota(&self) -> Option<u64> { self.spill_quota }
+    fn spill_lane(&mut self, _: usize, key: u64, pos: usize, _: bool) -> anyhow::Result<bool> {
+        self.disk_writes.push((key, pos));
+        Ok(true)
+    }
+    fn restore_spilled(&mut self, _: usize, key: u64, pos: usize) -> anyhow::Result<Option<usize>> {
+        assert!(self.disk_writes.contains(&(key, pos)) && !self.disk_deletes.contains(&key));
+        self.disk_restores.push((key, pos));
+        Ok(Some(pos))
+    }
+    fn spill_delete(&mut self, key: u64) -> anyhow::Result<()> {
+        self.disk_deletes.push(key);
+        Ok(())
+    }
     fn snapshot_refused(&mut self, reason: &'static str, est: u64, budget: u64, live: u64, is_tail: bool) {
         self.refused.push((reason, est, budget, live, is_tail));
     }
@@ -166,6 +185,42 @@ fn capture(pool: &mut PrefixPool, cfg: &config::Dsv41Config, tokens: &[u32], min
 
 fn live_deficit_at_8gb() -> u64 {
     uma_pressure_deficit(Some(AVAIL), FLOOR, UMA_PRESSURE_MARGIN_BYTES)
+}
+
+#[test]
+fn refused_prompt_tail_survives_in_the_boot_configured_disk_index_and_restores_by_key() {
+    let _l = mem::SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let pos = 304_356;
+    let prompt = vec![42; pos];
+    let mut followup = prompt.clone();
+    followup.extend([43; 21]);
+    let quota = 1_000_000_000;
+    for setting in [None, Some(quota)] {
+        let mut fwd = ForwardStub::long_tp_with_memory(false);
+        fwd.spill_quota = setting;
+        assert!(new_prefix_pool(&fwd, None).is_none());
+        let mut pool = new_prefix_pool(&fwd, Some((ASKED, MIN_KEEP))).unwrap();
+        assert_eq!(pool.spill().map(|tier| tier.quota()), setting);
+        let m = fwd.memory.as_mut().unwrap();
+        // The large snapshot's first probe also re-reads after trimming. Both samples
+        // admit the projected copy. The post-eviction check sees the lower reading.
+        let available = Some(m.available());
+        m.copy_samples.extend([available, available, Some(5_200_000_000)]);
+        assert!(take_snapshot(&mut fwd, &mut pool, 0, &prompt, &[], true, true, 1, &[]).unwrap().is_none());
+        assert_eq!(fwd.refused.last().map(|r| r.0), Some("post-eviction"));
+        assert!(fwd.captured.is_empty());
+        if setting.is_some() {
+            let key = crate::dsv41::tp::spill_io::key_of(&prompt, &[], super::super::prefix::attn_rule(), pos);
+            assert_eq!(fwd.disk_writes, [(key, pos)]);
+            assert!(fwd.disk_deletes.is_empty());
+            assert_eq!(admit_cached(&mut fwd, &mut pool, followup.clone()), pos);
+            assert_eq!(fwd.disk_restores, [(key, pos)]);
+        } else {
+            assert!(fwd.disk_writes.is_empty());
+            assert_eq!(admit_cached(&mut fwd, &mut pool, followup.clone()), 0);
+            assert!(fwd.disk_restores.is_empty());
+        }
+    }
 }
 
 #[test]

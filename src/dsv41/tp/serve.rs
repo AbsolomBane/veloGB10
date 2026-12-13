@@ -371,7 +371,7 @@ impl<'a> TpServe<'a> {
                 let gb = opt("dsv41-kv-spill-gb").and_then(|v| v.parse::<u64>().ok()).unwrap_or(super::spill_io::MAX_QUOTA_GB)
                     .clamp(1, super::spill_io::MAX_QUOTA_GB);
                 let mb = opt("dsv41-kv-spill-bounce-mb").and_then(|v| v.parse::<usize>().ok()).unwrap_or(32).clamp(4, 64);
-                match super::spill_io::SpillIo::new(std::path::PathBuf::from(&dir), mb << 20) {
+                match super::spill_io::SpillIo::new(std::path::PathBuf::from(&dir), gb * 1_000_000_000, mb << 20) {
                     Ok(x) => {
                         crate::reprintln!("dsv41 kv spill: rank {rank} tier ON at {dir} (quota {gb} GB, bounce {mb} MiB, O_DIRECT)");
                         Some(x)
@@ -2099,7 +2099,7 @@ impl Forward for TpForward<'_, '_> {
     }
 
     // ---- leg SPILL1: the NVMe tier ----
-    fn spill_enabled(&self) -> bool { self.s.io.is_some() }
+    fn spill_quota(&self) -> Option<u64> { self.s.io.as_ref().map(super::spill_io::SpillIo::quota) }
 
     fn spill_state(&mut self, snap: &Snapshot, key: u64) -> Result<bool> {
         let h = snap.data.downcast_ref::<SnapHandle>().context("spill_state: a foreign snapshot")?;
