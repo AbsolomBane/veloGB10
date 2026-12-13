@@ -959,11 +959,16 @@ pub fn boot_rank<'a>(g: &'a Gpu, cs: &'a cudarc::driver::CudaStream, cfg: &'a Ds
     // Parity: ensure WORKER_MASK is populated on every rank BEFORE TpModel::new spawns engram/io workers
     // so `engram::io::pin_worker()` pins to big Cortex-X925 cores instead of inheriting core 5.
     crate::cpu_affinity::ensure_worker_mask(&[5, 18, 19]);
-    let pooled = comm.world() == 2 && crate::kv_vmm::requested_mode() == Some(crate::kv_vmm::Mode::Lazy);
+    let pooled = super::kv_pool::requested(comm.world());
     let mut boot_guard = Guard::new(comm.world());
     let model = TpModel::new_serving(g, cs, cfg, comm, src, engram_dir, model_dir, so.chunk.max(super::fwd::HEAD_MAX) + so.tail_merge, so.max_seq, so.cache_mib, so.lanes, say);
     let allocated = if pooled {
-        boot_guard.agree("serve KV pool allocation", u32::from(model.is_ok()))
+        let receipt = if comm.world() == 2 {
+            u32::from(model.is_ok())
+        } else {
+            kv_extent_receipt(model.as_ref().ok().and_then(TpModel::kv_pool_free_pages))
+        };
+        boot_guard.agree("serve KV pool allocation", receipt)
     } else {
         Ok(())
     };
@@ -1647,8 +1652,8 @@ pub struct TpForward<'a, 'b> {
 impl<'a, 'b> TpForward<'a, 'b> {
     pub fn new(s: &'b mut TpServe<'a>, vocab: usize, max_seq: usize) -> Self {
         let n = s.m.lanes.len();
-        let reserve_snap = s.m.world != 2
-            || (n != 1 && s.m.kv_pool_free_pages().is_none())
+        let pooled = s.m.kv_pool_free_pages().is_some();
+        let reserve_snap = (!pooled && (s.m.world != 2 || n != 1))
             || opt("dsv41-prefix-reserve-snap").as_deref() != Some("off");
         TpForward { s, vocab, max_seq, free_q: Arc::new(Mutex::new(Vec::new())), next_id: 1, dead: false, cfg_min_suffix: crate::dsv41::ced::schedule::MIN_KEEP,
                     pf_total: vec![None; n], pf_first: vec![true; n], pf_full_at: vec![None; n], pf_ahead: vec![Vec::new(); n],
@@ -1829,7 +1834,7 @@ impl Forward for TpForward<'_, '_> {
     fn has_prefix_pool_governor(&self) -> bool { true }
 
     fn prioritizes_prefix_tail(&self) -> bool {
-        self.s.m.world == 2 && (self.lanes() == 1 || self.kv_pool_enabled())
+        self.kv_pool_enabled() || (self.s.m.world == 2 && self.lanes() == 1)
     }
 
     fn pool_allowance(&mut self, pool_bytes: u64, budget: u64) -> Option<u64> {

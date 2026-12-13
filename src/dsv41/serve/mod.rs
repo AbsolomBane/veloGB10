@@ -131,7 +131,7 @@ pub fn setup(args: &[String], model_dir: &str, tok: &QwenTokenizer, cfg: &Dsv41C
         image_token_id: cfg.image_token_id,
         vision_on: crate::dsv41::vision::vision_enabled(cfg),
         max_images: crate::dsv41::vision::max_images_from_registry(),
-        tok_reserve: world == 2 && prefix_on,
+        tok_reserve: prefix_on && (world == 2 || crate::dsv41::tp::kv_pool::requested(world)),
     };
     let default_chunk = if world >= 4 { 8192 } else { 2048 };
     let engine = EngineCfg {

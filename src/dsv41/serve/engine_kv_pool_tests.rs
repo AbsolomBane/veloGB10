@@ -16,18 +16,22 @@ enum Event {
 
 struct TestKv {
     capacity: usize,
-    rows: [usize; 2],
-    pos: [usize; 2],
+    rows: Vec<usize>,
+    pos: Vec<usize>,
     events: std::cell::RefCell<Vec<Event>>,
 }
 
 impl TestKv {
     fn new(capacity: usize) -> Self {
-        Self { capacity, rows: [0; 2], pos: [0; 2], events: std::cell::RefCell::default() }
+        Self::with_lanes(capacity, 2)
+    }
+
+    fn with_lanes(capacity: usize, lanes: usize) -> Self {
+        Self { capacity, rows: vec![0; lanes], pos: vec![0; lanes], events: std::cell::RefCell::default() }
     }
 
     fn fits(&self, lane: usize, rows: usize) -> bool {
-        self.rows[1 - lane] + self.rows[lane].max(rows) <= self.capacity
+        self.rows.iter().sum::<usize>() + rows.saturating_sub(self.rows[lane]) <= self.capacity
     }
 }
 
@@ -107,9 +111,10 @@ fn run_jobs(fwd: &mut TestKv, jobs: Vec<Job>) {
     let (handle, parts) = channel();
     for j in jobs { assert!(handle.submit(j).is_ok()); }
     drop(handle);
-    run(fwd, EngineCfg::simple(2, vec![1]), parts.rx, parts.waiting.clone(), parts.preparing);
+    let cfg = EngineCfg::simple(fwd.lanes(), vec![1]);
+    run(fwd, cfg, parts.rx, parts.waiting.clone(), parts.preparing);
     assert_eq!(parts.waiting.load(Ordering::SeqCst), 0);
-    assert_eq!(fwd.rows, [0; 2]);
+    assert!(fwd.rows.iter().all(|&rows| rows == 0));
 }
 
 fn drain(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Out>) -> Vec<Out> {
@@ -133,6 +138,21 @@ fn shared_kv_queues_a_fitting_prompt_until_a_running_lane_releases_its_extent() 
     let before = events.iter().position(|e| *e == Event::Prefill(3)).unwrap();
     let after = events.iter().position(|e| *e == Event::Prefill(4)).unwrap();
     assert!(events[before + 1..after].contains(&Event::Release(0)));
+}
+
+#[test]
+fn shared_kv_with_eight_lanes_queues_the_eighth_admission_until_pages_are_free() {
+    let mut fwd = TestKv::with_lanes(7 * INITIAL, 8);
+    let (jobs, outputs): (Vec<_>, Vec<_>) = (3..11).map(job).unzip();
+    run_jobs(&mut fwd, jobs);
+    let events = fwd.events.borrow();
+    let wait = events.iter().position(|event| *event == Event::Wait).expect("one request waits");
+    let eighth = events.iter().position(|event| *event == Event::Prefill(10)).unwrap();
+    assert!(events[..wait].contains(&Event::Map(6, INITIAL)));
+    assert!(events[wait..eighth].iter().any(|event| matches!(event, Event::Release(_))));
+    for mut output in outputs {
+        assert!(matches!(drain(&mut output).last(), Some(Out::Done { completion_tokens: 2, .. })));
+    }
 }
 
 #[test]

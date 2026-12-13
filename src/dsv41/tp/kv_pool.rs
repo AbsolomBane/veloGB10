@@ -10,11 +10,15 @@ use crate::kv_vmm::{self, KvVmm, Mode, PAGE};
 
 const STRIDES: [usize; 3] = [288, 64, 4];
 
+pub(crate) fn requested(world: usize) -> bool {
+    world >= 2 && kv_vmm::requested_mode() == Some(Mode::Lazy)
+}
+
 pub(crate) fn configured_bytes(world: usize, cfg: &Dsv41Config) -> Result<Option<usize>> {
-    if world != 2 || kv_vmm::requested_mode() != Some(Mode::Lazy) {
+    if !requested(world) {
         return Ok(None);
     }
-    let mut bytes = kv_vmm::pool_bytes_from_opts().context("DS4.1 TP=2 --kv-pool lazy requires --kv-pool-gb")?;
+    let mut bytes = kv_vmm::pool_bytes_from_opts().context("DS4.1 TP --kv-pool lazy requires --kv-pool-gb")?;
     if let Some(value) = crate::opts::lookup("dsv41-kv-pool-tokens").and_then(crate::opts::get).filter(|v| v != "unset") {
         let rows: usize = value.parse().context("--dsv41-kv-pool-tokens must be a positive token count")?;
         ensure!(rows > 0 && rows <= cfg.max_pos, "--dsv41-kv-pool-tokens must be within 1..={}", cfg.max_pos);
@@ -66,6 +70,13 @@ struct Lane {
     covered_rows: usize,
 }
 
+impl Lane {
+    fn pages_needed(&self, rows: usize) -> usize {
+        if rows <= self.covered_rows { return 0; }
+        self.planes.iter().map(|p| p.pages(rows).saturating_sub(p.mapped_pages)).sum()
+    }
+}
+
 pub(super) struct Pool {
     vmm: KvVmm,
     dev: Arc<CudaDevice>,
@@ -111,10 +122,7 @@ impl Pool {
     pub(super) fn pages_needed(&self, lane: usize, rows: usize) -> Result<usize> {
         let lane = self.lanes.get(lane).context("invalid KV pool lane")?;
         ensure!(rows <= self.max_seq, "KV pool extent {rows} exceeds context {}", self.max_seq);
-        if rows <= lane.covered_rows {
-            return Ok(0);
-        }
-        Ok(lane.planes.iter().map(|p| p.pages(rows).saturating_sub(p.mapped_pages)).sum())
+        Ok(lane.pages_needed(rows))
     }
 
     pub(super) fn map(&mut self, li: usize, rows: usize) -> Result<()> {
@@ -206,6 +214,42 @@ mod tests {
             .sum();
         assert_eq!(mixed, 442);
         assert!(mixed <= pages_for_tokens(&cfg, 1_048_576));
+    }
+
+    #[test]
+    fn tp3_page_accounting_agrees_for_eight_lanes_and_uneven_query_heads() {
+        let cfg = cfg();
+        let mk_lane = || Lane {
+            planes: cfg.kv_sources.iter().flat_map(|&src| STRIDES.map(|stride| Plane {
+                base: 0, stride, ratio: cfg.ratio(src).max(1) as usize, mapped_pages: 0,
+            })).collect(),
+            covered_rows: 0,
+        };
+        let mut ranks: [Vec<Lane>; 3] = std::array::from_fn(|_| (0..8).map(|_| mk_lane()).collect());
+        let pool = pages_for_tokens(&cfg, 1_048_576);
+        let mut free = [pool; 3];
+        for (lane, end) in [200_056, 120_045, 160_327, 206_196].into_iter().enumerate() {
+            for (rank, lanes) in ranks.iter_mut().enumerate() {
+                let need = lanes[lane].pages_needed(end);
+                assert_eq!(need, pages_for_tokens(&cfg, end));
+                assert!(need <= free[rank]);
+                free[rank] -= need;
+                for p in &mut lanes[lane].planes { p.mapped_pages = p.pages(end); }
+                lanes[lane].covered_rows = lanes[lane].planes.iter().map(Plane::covered_rows).min().unwrap();
+                assert_eq!(lanes[lane].pages_needed(end), 0);
+            }
+            assert_eq!(free, [free[0]; 3]);
+        }
+        let fifth = ranks[0][4].pages_needed(300_056);
+        assert!(fifth > free[0] && fifth <= pool);
+        for (rank, lanes) in ranks.iter_mut().enumerate() {
+            for lane in lanes {
+                free[rank] += lane.planes.iter().map(|p| p.mapped_pages).sum::<usize>();
+                *lane = mk_lane();
+            }
+        }
+        assert_eq!(free, [pool; 3]);
+        assert!(ranks.iter().all(|lanes| lanes[7].pages_needed(1_048_576) == pool));
     }
 
     #[test]

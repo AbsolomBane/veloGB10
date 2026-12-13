@@ -189,7 +189,7 @@ pub fn avail() -> Option<u64> { crate::uma_mem::avail() }
 
 /// Sample local allocation events on each rank write-side, without another TP message or GPU fence.
 pub(super) fn trace(model: &TpModel<'_>, event: &str, value: u64) {
-    if model.world != 2 || !crate::boot_report::debug() { return; }
+    if !crate::boot_report::debug() || (model.world != 2 && model.kv_pool_bytes().is_none()) { return; }
     let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let available = avail().unwrap_or(0);
     let (reserved, used) = pool_mem(&model.f.g.dev);
@@ -202,7 +202,7 @@ pub(super) fn trace(model: &TpModel<'_>, event: &str, value: u64) {
 /// Leg PFX4: a snapshot the engine refused, with the numbers. The head runs the admission; the node sees the
 /// same evictions and frees, so this line is the receipt for both ranks.
 pub fn trace_refused(model: &TpModel, reason: &str, est: u64, budget: u64, live: u64, is_tail: bool) {
-    if model.world != 2 || !crate::boot_report::debug() { return; }
+    if !crate::boot_report::debug() || (model.world != 2 && model.kv_pool_bytes().is_none()) { return; }
     let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let available = avail().unwrap_or(0);
     let (reserved, used) = pool_mem(&model.f.g.dev);
@@ -564,19 +564,15 @@ impl Governor {
 
     pub(super) fn reserve_bytes(&self) -> u64 { self.reserve }
 
-    /// Extra headroom the governor keeps above the line: a pending tokenization transient, and (multi-lane pooled
-    /// TP2 only) the expected graph-capture growth plus a hysteresis margin so captures between 250 ms polls stay
-    /// above the line. TP1 and single-lane runs keep the exact c45e400 setpoint.
-    fn head_extra(&self) -> u64 {
-        let mut e = self.pending;
-        if self.kv_pool_guard && self.world == 2 && self.active_lanes > 1 {
-            if self.graphs_on {
-                e = e.saturating_add(GRAPH_CAPTURE_EST.saturating_mul(self.active_lanes as u64));
-            }
-            e = e.saturating_add(EVICT_MARGIN);
-        }
-        e
+    /// Pool pressure margin for graph captures between samples and allocator hysteresis.
+    fn multi_lane_extra(&self) -> u64 {
+        if !self.kv_pool_guard || self.world < 2 || self.active_lanes <= 1 { return 0; }
+        let graphs = if self.graphs_on { GRAPH_CAPTURE_EST * self.active_lanes as u64 } else { 0 };
+        EVICT_MARGIN + graphs
     }
+
+    /// The head owns tokenization. In the pooled TP=2 recipe it also carries the graph margin.
+    fn head_extra(&self) -> u64 { self.pending.saturating_add(self.multi_lane_extra()) }
 
     /// Whether the 250 ms sample is due (the caller sends one memory probe before polling).
     pub fn sample_due(&self) -> bool { self.last.map_or(true, |t| t.elapsed() >= self.every) }
@@ -598,8 +594,8 @@ impl Governor {
         }).collect()
     }
 
-    /// Strict headroom can be negative, and becomes unknown if any rank stopped reporting. `head_extra` is charged
-    /// against the head only (the tokenization transient and graph captures are head-side).
+    /// Strict headroom is unknown if any rank stopped reporting. Pooled multi-rank servers
+    /// beyond the TP=2 recipe also reserve graph growth and hysteresis on every node.
     fn tightest_free(&mut self, head_avail: u64, nodes: &[Option<(u64, u64)>], head_extra: u64) -> Option<i128> {
         let strict = self.kv_pool_guard;
         if strict && head_avail == 0 { return None; }
@@ -608,9 +604,10 @@ impl Governor {
         };
         let head = headroom(head_avail, self.floor) - head_extra as i128;
         let mut free = head;
+        let node_extra = if self.world > 2 { self.multi_lane_extra() as i128 } else { 0 };
         for n in nodes {
             match n {
-                Some((avail, floor)) => free = free.min(headroom(*avail, *floor)),
+                Some((avail, floor)) => free = free.min(headroom(*avail, *floor) - node_extra),
                 None => {
                     self.warn_once();
                     return (!strict).then_some(head);
@@ -1123,6 +1120,36 @@ mod tests {
         assert_eq!(a, pool_allowance(pool, head, g.floor, g.reserve + extra, g.max));
         assert!(a > pool, "the graph reserve still leaves the pool room: {a} vs {pool}");
         set_active_lanes(0);
+    }
+
+    #[test]
+    fn tp3_pool_prices_the_tightest_rank_and_rejects_an_incomplete_probe() {
+        let _g = SNAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = Governor::new(6 * GIB, 0, false);
+        g.floor = 3_500_000_000;
+        g.set_world(3);
+        g.set_kv_pool_guard(true);
+        g.set_graphs_on(true);
+        g.active_lanes = 8;
+        g.pending = 96 * MIB;
+        let peer_extra = (8 * GRAPH_CAPTURE_EST + EVICT_MARGIN) as i128;
+        let seq = next_probe_seq();
+        let head = 9_000_000_000;
+        let word = pack_node_mem_kv(6_000_000_000, g.floor);
+        let (available, floor) = unpack_node_mem_kv(word).unwrap();
+
+        // One node still has the previous sequence even though the other reported.
+        set_node_sample(1, word, seq);
+        assert_eq!(g.tightest_free(head, &g.node_samples(), g.head_extra()), None);
+        set_node_sample(2, pack_node_mem_kv(8_000_000_000, g.floor), seq);
+        let expected = Some(available as i128 - floor as i128 - peer_extra);
+        assert_eq!(g.tightest_free(head, &g.node_samples(), g.head_extra()), expected);
+        // Rank 2 binds just as rank 1 did. The head's tokenizer margin does not affect either.
+        set_node_sample(1, pack_node_mem_kv(8_000_000_000, g.floor), seq);
+        set_node_sample(2, word, seq);
+        assert_eq!(g.tightest_free(head, &g.node_samples(), g.head_extra()), expected);
+        set_node_sample(2, u32::MAX, seq);
+        assert_eq!(g.tightest_free(head, &g.node_samples(), g.head_extra()), None);
     }
 
     #[test]
