@@ -255,7 +255,7 @@ pub struct Done {
     pub snap_full: bool,
     /// leg CE3: the state carries the prompt tail (`TpSnap::tail`)
     pub snap_tail: bool,
-    /// Both ranks completed the disk op. A local I/O failure is an agreed cache miss.
+    /// All ranks completed the disk op. A local I/O failure is an agreed cache miss.
     pub spill_ok: bool,
     /// per-lane model positions after the op
     pub pos: Vec<usize>,
@@ -367,7 +367,7 @@ impl<'a> TpServe<'a> {
         let start_pre = m.f.g.buf((n * 24 * 4).max(256)).expect("TpServe start_pre buffer");
         // leg SPILL1: the NVMe tier, only when the flags ask for it (absent = 540d75b's behaviour, byte for byte)
         let io = match opt("dsv41-kv-spill-dir") {
-            Some(dir) if world == 2 && !dir.is_empty() => {
+            Some(dir) if world >= 2 && !dir.is_empty() => {
                 let gb = opt("dsv41-kv-spill-gb").and_then(|v| v.parse::<u64>().ok()).unwrap_or(super::spill_io::MAX_QUOTA_GB)
                     .clamp(1, super::spill_io::MAX_QUOTA_GB);
                 let mb = opt("dsv41-kv-spill-bounce-mb").and_then(|v| v.parse::<usize>().ok()).unwrap_or(32).clamp(4, 64);
@@ -812,8 +812,14 @@ impl<'a> TpServe<'a> {
             crate::reprintln!("dsv41 kv spill: rank {} op {op} key {key:016x} failed: {e:#}", self.rank);
         }
         let receipt = [op, key as u32, (key >> 32) as u32, u32::from(local.is_ok())];
-        let peer = crate::net::exchange_u32s(&receipt, 8).context("dsv41 KV spill vote")?;
-        let ok = spill_receipts_ok(receipt, &peer)?;
+        let ok = if self.m.world == 2 {
+            let peer = crate::net::exchange_u32s(&receipt, 8).context("dsv41 KV spill vote")?;
+            spill_receipts_ok(receipt, &peer)?
+        } else {
+            let timeout_ms = opt("tp-lockstep-timeout-ms").and_then(|v| v.parse().ok()).unwrap_or(30_000);
+            let all = crate::net::exchange_u32s_all_dl(&receipt, 8, timeout_ms).context("dsv41 KV spill vote")?;
+            spill_world_receipts_ok(receipt, &all, self.m.world)?
+        };
         if !ok {
             if let Some(io) = self.io.as_ref() { io.delete(key); }
         }
@@ -927,6 +933,16 @@ fn spill_receipts_ok(local: [u32; 4], peer: &[u32]) -> Result<bool> {
     ensure!(peer.len() == local.len() && peer[..3] == local[..3] && peer[3] <= 1,
             "dsv41 KV spill: mismatched TP receipt, local {local:?}, peer {peer:?}");
     Ok(local[3] == 1 && peer[3] == 1)
+}
+
+fn spill_world_receipts_ok(local: [u32; 4], all: &[Vec<u32>], world: usize) -> Result<bool> {
+    ensure!(all.len() == world, "dsv41 KV spill: got {} receipts for {world} ranks", all.len());
+    let mut accepted = true;
+    for peer in all {
+        // Check protocol fields even after another rank returned a cache miss.
+        accepted &= spill_receipts_ok(local, peer)?;
+    }
+    Ok(accepted)
 }
 
 fn spill_header(m: &TpModel<'_>, mode: CedMode, pos: usize, kind: StateKind) -> super::spill_io::Header {
@@ -2241,6 +2257,36 @@ mod tests {
         assert!(!spill_receipts_ok(miss, &miss).unwrap());
         assert!(spill_receipts_ok(ok, &[22, 0x1234, 0xfedc, 1]).is_err());
         assert!(spill_receipts_ok(ok, &[23, 0x1234, 0xfedd, 1]).is_err());
+    }
+
+    #[test]
+    fn tp3_spill_receipt_hub_requires_every_rank_to_confirm_the_same_key() {
+        use crate::net::hub_mock::Net;
+        let world = 3;
+        let fabric = Net::new(world, false);
+        std::thread::scope(|scope| {
+            let ranks: Vec<_> = (0..world).map(|rank| {
+                let mut hub = fabric.hub(rank, Some(std::time::Duration::from_secs(2)));
+                scope.spawn(move || {
+                    let match_key = [22, 0x1234, 0xfedc, 1];
+                    let all = crate::net::hub_all(&mut hub, &match_key, 8).unwrap();
+                    assert!(spill_world_receipts_ok(match_key, &all, world).unwrap());
+                    assert!(spill_world_receipts_ok(match_key, &all[..world - 1], world).is_err());
+
+                    for failed_rank in 0..world {
+                        let local = [23, 0x1234, 0xfedc, u32::from(rank != failed_rank)];
+                        let all = crate::net::hub_all(&mut hub, &local, 8).unwrap();
+                        assert!(!spill_world_receipts_ok(local, &all, world).unwrap());
+                    }
+
+                    let local = [23, 0x1234, if rank == 2 { 0xfedd } else { 0xfedc }, u32::from(rank != 1)];
+                    let all = crate::net::hub_all(&mut hub, &local, 8).unwrap();
+                    assert!(spill_world_receipts_ok(local, &all, world).is_err());
+                })
+            }).collect();
+            for rank in ranks { rank.join().unwrap(); }
+        });
+        assert!(fabric.clobbers().is_empty());
     }
 
     #[test]
