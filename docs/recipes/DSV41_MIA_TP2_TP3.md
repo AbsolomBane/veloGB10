@@ -52,7 +52,11 @@ At TP=3 the recipe keeps the velo default (2048 MiB): there is plenty of memory,
 ## 3. Hardware and network
 
 - **TP=2:** 2 × GB10 (128 GB unified memory each). Two direct QSFP cables, one per rail, between the ConnectX-7 ports that face each other. One /24 subnet per rail, **MTU 9000** on every RoCE interface. Each box passes the two RoCE devices that face its peer to `--rdma-dev` (find them with `ibdev2netdev`).
-- **TP=3:** 3 × GB10 in a full mesh: every pair of boxes connected by a direct cable, one subnet per link, MTU 9000. `--tp-fabric mesh` on every box.
+- **TP=3:** 3 × GB10 in a full mesh: every pair of boxes connected by two direct cables (one per rail, six cables in total), one subnet per link, MTU 9000. `--tp-fabric mesh` on every box.
+- **Dual rail** (`--dsv41-dual-rail auto`, on by default when every box has both cables): exchanges of 16 KiB or more are split in two halves, one per rail. Measured against `off` on the same binary, same day:
+  - **TP=3:** prefill **+4–6%** (VeloBench 8K / 64K: 4,093 / 4,233 vs 3,846 / 4,032 tok/s; cold 10K–307K prompts +2–3.5% on all ten runs, e.g. a 307K prompt in 83–85 s instead of 87–89 s); single-stream decode about the same to slightly better (code 120.1 vs 118.6 tok/s).
+  - **TP=2:** prefill within ±3% (no measurable gain); single-stream decode about the same (code 89.0 vs 83.2 tok/s).
+  - Greedy output is identical with dual rail on and off, at TP=2 and TP=3. Keep it on: it costs nothing. With `--dsv41-dual-rail off` the rail-2 cables carry no traffic and can be removed (with the server stopped).
 - Disk: the head needs ~390 GiB for the model pack. Nodes keep their rank shards in `~/.cache/gb10_tp`. At TP=2 each box also needs room for the spill directory (`--dsv41-kv-spill-gb`, 10 GB in this recipe) on a local NVMe.
 
 ## 4. Box preparation (every box)
