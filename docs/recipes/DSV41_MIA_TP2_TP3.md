@@ -5,7 +5,7 @@
 One build, two topologies, measured back to back on the same day with the same binary and the same benchmark:
 
 - **TP=2 (two boxes):** full 1,048,576-token context, **4 concurrent lanes** sharing one KV page pool, prefix cache on every turn, and an **NVMe spill tier** for prefix states, on boxes that have only ~5–8 GB of free memory while serving.
-- **TP=3 (three boxes, full mesh):** the same build with ~28–30 GB free per box; faster, with no memory pressure.
+- **TP=3 (three boxes, full mesh):** faster, with ~28–30 GB free per box. The same shared KV pool and NVMe spill now work at TP=3 too (branch `084-AB-ds41-tp3-kvpool`): by default 4 lanes × 1M from one 4M-token page pool.
 
 The upstream guide runs this pack at TP=2 with two lanes at 64K context and recommends TP=3 or more for the full 1M window. This recipe serves 1M with four lanes on two boxes.
 
@@ -21,10 +21,11 @@ Branch [`084-AB-ds41-tp2-kvspill`](https://github.com/AbsolomBane/veloGB10/tree/
 | **Node-memory governor** (from `084-AB-node-mem`) | The prefix-pool governor reads every rank's free memory and watchdog floor and budgets the pool by the tightest box. Before, it saw only the head while every rank holds a full copy of the pool. |
 | **DS4.1 prefix cache at TP=2** (from `084-AB`) | The generic memory margin no longer evicts the DS4.1 pool between governor samples; `--dsv41-prefix-reserve-snap off` lets a TP=2 server keep a ~970K-token prefix state, with a live headroom check before every snapshot. |
 | **TP=3 full-mesh fabric** (from `084-tp3-mesh`) | `--tp-fabric mesh` for three boxes where every pair is cabled directly. |
+| **Shared KV pool and NVMe spill at TP=3** (branch [`084-AB-ds41-tp3-kvpool`](https://github.com/AbsolomBane/veloGB10/tree/084-AB-ds41-tp3-kvpool), commit `3df76a4` = `3121921` + 2 commits) | The pool and the spill tier run on every TP size from 2 up, not only on two boxes: page accounting, admission and the pressure guard read all ranks, and a spilled state is restored only after every rank confirms the same key. Greedy output is unchanged (same hashes with the pool off and on). |
 
 Greedy output is deterministic: the same request gives byte-identical output on every run of a topology (checked at the start of every measured run below).
 
-The KV pool and the spill tier apply at TP=2 only. At TP=3 each lane allocates its own KV as upstream does; there is plenty of memory for that.
+On `3121921` the KV pool and the spill tier run at TP=2 only; for them at TP=3 use `084-AB-ds41-tp3-kvpool` (section 8).
 
 ## 2. How we got to the memory settings
 
@@ -103,6 +104,8 @@ cargo +1.98.0 build --release --locked
 
 Copy the same binary to every box and check that the SHA-256 matches.
 
+For the shared KV pool and spill at TP=3, build branch `084-AB-ds41-tp3-kvpool` (commit `3df76a4`) the same way.
+
 ## 6. Model
 
 The ready-to-serve bundle (Mia-AiLab EXL3 2.9 bpw EAQ weights + stock FP8 Engram tables + precomputed manifests and hashes), on the head only:
@@ -169,7 +172,17 @@ Then the head:
   --prefix-cache on --mem-watchdog-gb 3.5
 ```
 
-No KV pool or spill flags: at TP=3 they are not needed, and the build enables them only at TP=2. The Engram row cache stays at the velo default (2048 MiB).
+This is the plain TP=3 recipe on `3121921`: each lane allocates its own KV. The Engram row cache stays at the velo default (2048 MiB).
+
+**TP=3 with the shared KV pool (branch `084-AB-ds41-tp3-kvpool`, our default).** Same node command; on the head replace `--max-batch 4` with:
+
+```bash
+  --max-batch 4 --kv-pool lazy --kv-pool-gb 4
+```
+
+`--kv-pool-gb 4` is ~4.4M tokens of KV pages per box (1M tokens take ~0.96 GB at TP=3), so all four lanes can hold 1M at the same time. For more agents at once with a shared 1M budget, use `--max-batch 6 --kv-pool lazy --kv-pool-gb 1 --dsv41-kv-pool-tokens 1048576`: a lane that does not fit waits in the queue instead of being cut.
+
+Optional NVMe spill at TP=3: add `--dsv41-kv-spill-dir <local nvme dir> --dsv41-kv-spill-gb 10 --dsv41-kv-spill-bounce-mb 32` on **every** box (head and both nodes).
 
 The server speaks the OpenAI chat-completions API on the head's port. Set your client's context length to 1,048,576.
 
@@ -223,13 +236,31 @@ At TP=2, when a turn-2 state had been moved to NVMe, the restore took 1.2–2.6 
 
 **TP=2 gives ~77–85% of TP=3's speed with two boxes instead of three**, while holding four 200K conversations at 1M context.
 
+### TP=3 with the shared KV pool and NVMe spill (`3df76a4`)
+
+Same boxes, clock cap and VeloBench runner. Greedy hashes were identical with the pool off and on, and with spill on.
+
+| VeloBench (aggregate tok/s) | 1 stream | 2 streams | 4 streams | 6 streams |
+|---|---:|---:|---:|---:|
+| Code, 4 lanes, `--kv-pool-gb 4` | 115.3 | 221.8 | 290.6 | — |
+| Code, 6 lanes, shared 1M | 114.3 | 221.1 | 375.9 | 272.3 |
+| Sci-fi, 4 lanes, `--kv-pool-gb 4` | 69.4 | 131.9 | 164.5 | — |
+| Sci-fi, 6 lanes, shared 1M | 69.4 | 132.3 | 227.2 | 269.8 |
+
+Prefill with the pool: 8K ~4,000 tok/s, 64K ~4,160–4,180 tok/s, the same as without it. The 4-stream cells vary between runs (see note 1); one or two streams and prefill do not.
+
+- **Six agents, shared 1M pool:** 1.28M prompt tokens in turn 1, so the sixth request waited in the queue while the pool was full, then ran; all six finished and turn 2 reused each previous prompt in full. Lowest free memory 27–31 GB per box.
+- **Three turns at ~970K on one lane:** turns 2 and 3 reused 969,774 and 969,795 tokens and took 1.5 s each (TTFT ~0.3 s); all answers correct. Lowest free memory 18–22 GB per box.
+- **NVMe spill at TP=3:** with the prefix memory budget set to 0, every state went to disk; the same 8 `.kv` files (4–33 MB) appeared on all three boxes, every restore was confirmed on every rank, and turn 2 of two 28.8K-token agents reused 100% of the prompt with TTFT 0.38 s (cold turn 1: 8.9–17.9 s).
+
 ## 11. Known limits
 
 - At TP=2, under four long lanes, the head works on the governor line by design (about 5.1 GB free at a 3.5 GB floor). Do not run other memory-heavy programs on the TP=2 boxes.
 - `--engram-row-cache-mib 256` at TP=2 hit one fatal Engram row-read timeout early in a benchmark run (not reproduced; cause not found). Use 512.
 - Code at 4 streams varies a lot between runs, on TP=2 and TP=3 (see note 1). Repeat it before comparing builds.
 - After switching to a newly built binary, the first boot can run noticeably slower for its first benchmark (we saw ~25% lower prefill on one TP=2 first boot; a second boot was back to normal). Do one warm-up boot before measuring.
-- The KV pool and the spill tier are TP=2 only in this build.
+- On `3121921` the KV pool and the spill tier are TP=2 only; use `084-AB-ds41-tp3-kvpool` for them at TP=3.
+- DSpark verifies at most 24 rows per round, and each lane takes one row before its drafts. With more than four lanes each lane gets fewer drafts, so code throughput at 6 or 8 streams can be lower than at 4 (we measured 375.9 → 272.3 tok/s from 4 to 6 streams; sci-fi still rose, 227.2 → 269.8). The DS4.1 server runs at most 8 lanes.
 - The recipe keeps the default FP32 TP wire. We measured `--dsv41-wire-bf16 on --dsv41-prefill-bf16-partials on` at TP=2: prefill within 0–4% of FP32, generation within run-to-run noise, and greedy output no longer deterministic (the same request gave different outputs twice). Not used.
 
 ## Credits
